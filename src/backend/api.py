@@ -2,7 +2,10 @@
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.exception_handlers import (
+    http_exception_handler, request_validation_exception_handler)
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from dotenv import load_dotenv
 import chromadb
@@ -10,6 +13,9 @@ import os
 import textwrap
 from motor.motor_asyncio import AsyncIOMotorClient
 import datetime
+import json
+import logging
+import httpx
 import groq
 from tenacity import retry, stop_after_attempt, wait_exponential
 from tenacity import wait_exponential
@@ -19,7 +25,9 @@ from prometheus_fastapi_instrumentator import Instrumentator
 load_dotenv()
 
 # Ezek már importáláskor olvasnak környezeti változókat, ezért jönnek a load_dotenv() után.
-from src.backend import knowledge  # noqa: E402
+from src.backend import config, knowledge  # noqa: E402
+from src.backend.agent import diagnose  # noqa: E402
+from src.backend.diagnostics import ErrorLog, Toolbox, describe  # noqa: E402
 from src.backend.llm import (  # noqa: E402
     TEXT_MODEL, GroundedAnswer, InvalidModelOutput, ask_json, ask_text, create_groq_client, embed_texts)
 from src.backend.vision_rag import InvalidImage, analyze_image  # noqa: E402
@@ -56,17 +64,21 @@ def get_groq_client(request: Request) -> groq.AsyncGroq:
 async def lifespan(app: FastAPI):
     app.state.groq_client = create_groq_client()
 
+    # Alapértéken 30 másodpercig várna egy leállt adatbázisra.
     mongo_client = AsyncIOMotorClient(
-        os.getenv("MONGO_URI", "mongodb://mongo:27017"))
+        config.MONGO_URI, serverSelectionTimeoutMS=3000)
     app.state.mongo_client = mongo_client
     app.state.chat_collection = mongo_client["mi_kurzus"]["chat_history"]
 
     neo4j_driver = AsyncGraphDatabase.driver(
-        os.getenv("NEO4J_URI", "bolt://neo4j:7687"), auth=("neo4j", "password123"))
+        config.NEO4J_URI, auth=("neo4j", "password123"))
     app.state.neo4j_driver = neo4j_driver
+    app.state.http = httpx.AsyncClient()
+    app.state.errors = ErrorLog()
 
     yield
 
+    await app.state.http.aclose()
     mongo_client.close()
     await neo4j_driver.close()
 
@@ -79,6 +91,24 @@ class ChatInput(BaseModel):
 app = FastAPI(lifespan=lifespan, title="RAG, FastAPI és ChromaDB példa", version="1.0.0",
               description="Ez egy egyszerű példa a Retrieval-Augmented Generation (RAG) megvalósítására FastAPI és ChromaDB segítségével.")
 Instrumentator().instrument(app).expose(app)
+
+
+@app.exception_handler(HTTPException)
+async def log_http_error(request: Request, error: HTTPException):
+    """Az eredeti hibát is megjegyzi, hogy a diagnosztikai ügynök lássa a valódi okot."""
+    cause = error.__cause__ or error.__context__
+    request.app.state.errors.add(
+        request.url.path, error.status_code, describe(cause) if cause else str(error.detail))
+    return await http_exception_handler(request, error)
+
+
+@app.exception_handler(RequestValidationError)
+async def log_invalid_request(request: Request, error: RequestValidationError):
+    fields = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()]
+    request.app.state.errors.add(request.url.path, 422, "; ".join(fields))
+    return await request_validation_exception_handler(request, error)
+
+
 chroma_client = chromadb.PersistentClient(
     path=os.getenv("CHROMA_PATH", "./chroma_db"))
 # Új név: a korábbi, Geminivel készült vektorok mérete eltér, nem keverhetők.
@@ -367,3 +397,56 @@ async def extract_graph(doc: GraphDocumentInput, request: Request):
 
     except Exception as e:
         raise to_http_error(e)
+
+
+class DiagnoseInput(BaseModel):
+    session_id: str
+    problem: str
+
+
+async def save_diagnosis(chat_collection, data: DiagnoseInput, diagnosis: dict):
+    """A chatben vissza lehet kérdezni rá. Leállt MongoDB mellett is kell a diagnózis."""
+    solution = "\n".join(f"{i}. {step}" for i, step in enumerate(diagnosis["solution"], 1))
+    now = datetime.datetime.utcnow()
+    try:
+        await chat_collection.insert_many([
+            {
+                "session_id": data.session_id,
+                "role": "user",
+                "content": f"[Diagnosztika] {data.problem}",
+                "timestamp": now
+            },
+            {
+                "session_id": data.session_id,
+                "role": "model",
+                "content": f"{diagnosis['cause']}\n{solution}",
+                "timestamp": now + datetime.timedelta(milliseconds=1)
+            }
+        ])
+    except Exception:
+        logging.getLogger("uvicorn.error").warning(
+            "A diagnózist nem sikerült menteni.", exc_info=True)
+
+
+@app.post("/diagnose")
+async def run_diagnosis(data: DiagnoseInput, request: Request):
+    """6. Lépés: Diagnosztikai ügynök, soronként egy JSON esemény (NDJSON)"""
+    client = get_groq_client(request)
+    state = request.app.state
+    toolbox = Toolbox(
+        mongo_client=state.mongo_client, neo4j_driver=state.neo4j_driver,
+        collection=collection, embed=embed_texts, errors=state.errors,
+        openapi=app.openapi, http=state.http)
+
+    async def events():
+        try:
+            async for event in diagnose(client, toolbox, data.problem):
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+                if event["type"] == "diagnosis":
+                    await save_diagnosis(state.chat_collection, data, event)
+        except Exception as error:
+            # A válasz már elindult, státuszkódot nem lehet küldeni.
+            detail = to_http_error(error).detail
+            yield json.dumps({"type": "error", "detail": detail}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(events(), media_type="application/x-ndjson")

@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import uuid
+from dataclasses import dataclass
 
 # Az api modul importáláskor nyitja meg a ChromaDB-t, ezért ezt még előtte kell beállítani.
 os.environ["CHROMA_PATH"] = tempfile.mkdtemp(prefix="chroma_test_")
@@ -14,6 +15,24 @@ import httpx
 import pytest
 from groq import AsyncGroq
 from PIL import Image
+
+
+@dataclass
+class ToolCall:
+    """A modell eszközhívása; az arguments szöveg is lehet, hibás JSON kipróbálásához."""
+    name: str
+    arguments: dict | str
+
+    def as_json(self, index):
+        arguments = self.arguments
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments)
+        return {"id": f"hivas_{index}", "type": "function",
+                "function": {"name": self.name, "arguments": arguments}}
+
+
+# A Groq így jelzi, ha a modell nem létező eszközt hívott.
+BAD_TOOL_CALL = object()
 
 
 class GroqStub:
@@ -37,11 +56,18 @@ class GroqStub:
         reply = self.replies.pop(0)
         if isinstance(reply, int):
             return httpx.Response(reply, json={"error": {"message": "teszt hiba"}})
-        content = reply if isinstance(reply, str) else json.dumps(reply)
+        if reply is BAD_TOOL_CALL:
+            return httpx.Response(400, json={"error": {
+                "message": "attempted to call tool 'json'", "code": "tool_use_failed"}})
+        if isinstance(reply, ToolCall):
+            message = {"role": "assistant", "content": None,
+                       "tool_calls": [reply.as_json(len(self.requests))]}
+        else:
+            content = reply if isinstance(reply, str) else json.dumps(reply)
+            message = {"role": "assistant", "content": content}
         return httpx.Response(200, json={
             "id": "x", "object": "chat.completion", "created": 0, "model": "m",
-            "choices": [{"index": 0, "finish_reason": "stop",
-                         "message": {"role": "assistant", "content": content}}],
+            "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
         })
 
 

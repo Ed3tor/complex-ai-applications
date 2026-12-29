@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from conftest import ToolCall
 from fastapi.testclient import TestClient
 
 from src.backend import api
@@ -258,3 +259,78 @@ def test_graph_relations_are_saved(server, groq_stub):
     query, params = api.app.state.neo4j_driver.queries[0]
     assert "(a:`Person`" in query and "[r:`HASZNÁLJA`]" in query
     assert params == {"source_name": "Kata", "target_name": "Python"}
+
+
+def diagnose(server):
+    response = server.post("/diagnose", json={"session_id": "s1", "problem": "Nem megy a chat"})
+    return response, [json.loads(line) for line in response.text.splitlines()]
+
+
+DIAGNOSIS = ToolCall("submit_diagnosis", {
+    "cause": "Elfogyott a keret.", "solution": ["Várj egy percet."],
+    "evidence": [1], "confidence": "biztos"})
+
+
+def test_agent_sees_the_real_backend_errors(server, groq_stub):
+    groq_stub.will_reply(429, ToolCall("read_errors", {}), DIAGNOSIS)
+    server.post("/chat", json={"session_id": "s1", "prompt": "Szia"})
+
+    response, (step, diagnosis) = diagnose(server)
+
+    assert response.status_code == 200
+    error = step["result"]["errors"][0]
+    assert (error["endpoint"], error["status"]) == ("/chat", 429)
+    assert "RateLimitError" in error["message"]
+    assert diagnosis["cause"] == "Elfogyott a keret."
+
+
+def test_invalid_requests_are_logged_for_the_agent(server, groq_stub):
+    groq_stub.will_reply(ToolCall("read_errors", {}), DIAGNOSIS)
+    server.post("/chat", json={"prompt": "Szia"})
+
+    _, (step, _) = diagnose(server)
+
+    error = step["result"]["errors"][0]
+    assert (error["endpoint"], error["status"]) == ("/chat", 422)
+    assert "session_id" in error["message"]
+
+
+def test_diagnosis_enters_the_chat_history(server, groq_stub):
+    groq_stub.will_reply(ToolCall("read_errors", {}), DIAGNOSIS)
+
+    diagnose(server)
+
+    contents = [doc["content"] for doc in api.app.state.chat_collection.docs]
+    assert contents == ["[Diagnosztika] Nem megy a chat",
+                        "Elfogyott a keret.\n1. Várj egy percet."]
+
+
+def test_diagnosis_works_while_mongodb_is_down(server, groq_stub, monkeypatch):
+    async def fail(docs):
+        raise ConnectionError("mongo")
+    monkeypatch.setattr(api.app.state.chat_collection, "insert_many", fail)
+    groq_stub.will_reply(ToolCall("read_errors", {}), DIAGNOSIS)
+
+    _, events = diagnose(server)
+
+    assert [event["type"] for event in events] == ["step", "diagnosis"]
+
+
+def test_groq_failure_during_diagnosis_is_reported_in_the_stream(server, groq_stub):
+    groq_stub.will_reply(ToolCall("read_errors", {}), 503)
+
+    _, events = diagnose(server)
+
+    assert events[-1]["type"] == "error"
+    assert "Groq" in events[-1]["detail"]
+
+
+def test_agent_can_look_up_the_real_endpoints(server, groq_stub):
+    groq_stub.will_reply(ToolCall("read_endpoints", {}), DIAGNOSIS)
+
+    _, (step, _) = diagnose(server)
+
+    assert step["result"]["POST /chat"] == {"required": ["session_id", "prompt"]}
+    assert step["result"]["POST /add_document"] == {"required": ["text"], "optional": ["title"]}
+    assert step["result"]["POST /chat_with_image"] == {"required": ["session_id", "prompt", "file"]}
+    assert step["result"]["GET /list_documents"] == {}

@@ -1,3 +1,4 @@
+import json
 import uuid
 import streamlit as st
 import requests
@@ -20,12 +21,13 @@ st.set_page_config(page_title="Hibaelhárító asszisztens",
 
 st.title("🛠️ Hibaelhárító asszisztens")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📚 Új leírás",
     "💬 Chat",
     "🗂️ Tudásbázis",
     "👁️ Képelemzés",
-    "🕸️ Tudásgráf"
+    "🕸️ Tudásgráf",
+    "🩺 Diagnosztika"
 ])
 
 with tab1:
@@ -285,3 +287,68 @@ with tab5:
                         st.error(f"Hiba a szerver oldalon: {response.text}")
                 except Exception as e:
                     st.error(f"❌ Kapcsolódási hiba: {e}")
+
+TOOL_LABELS = {
+    "check_services": "Szolgáltatások ellenőrzése",
+    "read_errors": "Backend hibák átnézése",
+    "read_metrics": "Mérések lekérdezése",
+    "read_config": "Beállítások ellenőrzése",
+    "read_endpoints": "Végpontok átnézése",
+    "search_knowledge": "Keresés a leírásokban",
+}
+
+
+def step_label(event):
+    label = TOOL_LABELS.get(event["tool"], event["tool"])
+    details = ", ".join(str(value) for value in event["arguments"].values())
+    return f"{event['number']}. {label}" + (f": {details}" if details else "")
+
+
+with tab6:
+    st.header("Diagnosztika")
+
+    problem = st.text_area(
+        "Mi a probléma?", placeholder="Pl.: A chat hibát dob, pedig tegnap még ment.")
+
+    if st.button("Vizsgálat", type="primary"):
+        if problem.strip() == "":
+            st.warning("Írd le, mi a probléma!")
+        else:
+            diagnosis = None
+            try:
+                with st.status("Vizsgálat...", expanded=True) as status:
+                    with requests.post(
+                        f"{API_BASE_URL}/diagnose",
+                        json={"session_id": st.session_state.session_id, "problem": problem},
+                        stream=True
+                    ) as response:
+                        if response.status_code != 200:
+                            status.update(label="A vizsgálat nem indult el", state="error")
+                            st.error(error_detail(response))
+                        else:
+                            for line in response.iter_lines():
+                                event = json.loads(line)
+                                if event["type"] == "step":
+                                    st.write(step_label(event))
+                                    st.json(event["result"], expanded=False)
+                                elif event["type"] == "error":
+                                    status.update(label="A vizsgálat megszakadt", state="error")
+                                    st.error(event["detail"])
+                                else:
+                                    diagnosis = event
+                                    status.update(label="Vizsgálat kész", state="complete")
+            except requests.exceptions.RequestException:
+                st.error("❌ Megszakadt a kapcsolat a backenddel.")
+
+            if diagnosis:
+                solution = "\n".join(
+                    f"{i}. {step}" for i, step in enumerate(diagnosis["solution"], 1))
+                st.info(f"{diagnosis['cause']}\n\n{solution}")
+                evidence = ", ".join(f"{n}." for n in diagnosis["evidence"])
+                st.caption(f"Bizonyosság: {diagnosis['confidence']}"
+                           + (f" · Bizonyíték: {evidence} lépés" if evidence else ""))
+
+                st.session_state.chat_history.append(
+                    {"role": "user", "content": f"[Diagnosztika] {problem}"})
+                st.session_state.chat_history.append(
+                    {"role": "model", "content": f"{diagnosis['cause']}\n\n{solution}"})

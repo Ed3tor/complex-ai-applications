@@ -9,6 +9,9 @@
 ## MongoDB nem elérhető
 ServerSelectionTimeoutError vagy „mongo:27017: getaddrinfo failed”: a mongo hostnév csak a Docker hálózatán belül él. A backendet a DevContainerben futtasd. Ha azon kívül indítod, a MONGO_URI változóban adj meg elérhető címet.
 
+## Leállt adatbázis konténer
+Ha a backend konténerben fut, és a MongoDB vagy a Neo4j mégsem érhető el („Name or service not known”, „No servers found yet”), akkor az adatbázis konténere állt le. A saját gépeden a docker ps -a megmutatja a nevét, a docker start és a név elindítja.
+
 ## Neo4j nem elérhető
 ServiceUnavailable vagy „Couldn't connect to neo4j:7687”: a Neo4j indulása fél-egy perc, várj, majd próbáld újra. Ha utána sem megy, nézd meg a konténer naplóját a docker logs paranccsal.
 

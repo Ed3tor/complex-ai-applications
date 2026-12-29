@@ -38,7 +38,8 @@ class GroundedAnswer(BaseModel):
 def create_groq_client() -> AsyncGroq | None:
     """Kulcs nélkül None: a backend ettől még elindul, csak az MI-végpontok nem élnek."""
     api_key = os.getenv("GROQ_API_KEY")
-    return AsyncGroq(api_key=api_key) if api_key else None
+    # Kéréskorlátnál a Groq megmondja, mennyit kell várni; ezt a kliens kivárja.
+    return AsyncGroq(api_key=api_key, max_retries=4) if api_key else None
 
 
 async def ask_text(client: AsyncGroq, messages: list[dict]) -> str:

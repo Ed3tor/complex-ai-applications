@@ -14,13 +14,14 @@ A projekt célja, hogy a hagyományos "Jupyter Notebook" szintű kísérletezés
 
 ---
 
-## Beadandó (Minor): hibaelhárító asszisztens
+## Beadandó (Major): hibaelhárító asszisztens
 
-A `feature/06_mlops-docker-grafana` ágra épül. Feltöltesz egy képernyőképet egy hibáról, és az asszisztens a projekt saját leírásai alapján segít: melyik port foglalt, melyik konténer nem fut, mit kell átírni.
+A `feature/06_mlops-docker-grafana` ágra épül. Leírod a hibát vagy feltöltesz róla egy képernyőképet, és az asszisztens megmondja, mi a baj és mit kell tenni.
 
 * **Patch:** Gemini helyett Groq, helyben futó embeddinggel.
 * **Minor:** a képelemzés és a chat is a tudásbázisból dolgozik, és megmutatja a forrást.
-* **Tudásbázis:** 34 leírás a [data/tudasbazis.md](data/tudasbazis.md) fájlban, próbaképek a [data/mintakepek](data/mintakepek) mappában.
+* **Major:** diagnosztikai ügynök. A modell maga dönti el, mit vizsgál meg a futó rendszeren, és a talált bizonyítékok alapján ad diagnózist.
+* **Tudásbázis:** 35 leírás a [data/tudasbazis.md](data/tudasbazis.md) fájlban, próbaképek a [data/mintakepek](data/mintakepek) mappában.
 
 ---
 
@@ -142,6 +143,32 @@ graph LR
     C -->|Vizuális Render| E[Streamlit UI - Agraph]
 ```
 
+### 5. Diagnosztikai ügynök
+A **Diagnosztika** fülön leírt problémához a modell eszközöket hív, amíg meg nem találja az okot. A lépések élőben látszanak.
+
+```mermaid
+graph LR
+    U[Probléma] --> M{Groq gpt-oss-120b}
+    M -->|eszközhívás| T[Eszköz futtatása]
+    T -->|eredmény| M
+    M -->|submit_diagnosis| D[Ok, teendők, bizonyíték]
+```
+
+| Eszköz | Mit néz meg |
+|---|---|
+| `check_services` | Elérhető-e a MongoDB, Neo4j, ChromaDB, Prometheus, Grafana |
+| `read_errors` | A backend utolsó hibái az eredeti kivétellel |
+| `read_metrics` | Kérések és válaszidők a Prometheusból |
+| `read_config` | Címek, modellek, van-e kulcs (az értéke nélkül) |
+| `read_endpoints` | A valódi végpontok és mezőik |
+| `search_knowledge` | A tudásbázis leírásai |
+
+* Az eszközök csak olvasnak, a rendszeren nem változtatnak.
+* Vizsgálat nélkül nem fogadunk el diagnózist, létező bizonyíték nélkül pedig csak „bizonytalan” lehet.
+* Legfeljebb 7 kör fut, az utolsóban a modellnek diagnózist kell adnia.
+* A `/diagnose` végpont soronként egy JSON eseményt küld (NDJSON).
+* Korlát: az ügynök a backendben fut és Groqot használ, ezért ezek leállását nem tudja kivizsgálni.
+
 ## Project struktúra
 
 ```
@@ -153,6 +180,9 @@ graph LR
 │   ├── backend/
 │   │   ├── api.py            # FastAPI végpontok
 │   │   ├── llm.py            # Groq-hívások és helyi embedding
+│   │   ├── agent.py          # Diagnosztikai ügynök ciklusa
+│   │   ├── diagnostics.py    # Az ügynök eszközei
+│   │   ├── config.py         # Szolgáltatások címei
 │   │   ├── seed.py           # Tudásbázis betöltése (make seed)
 │   │   ├── knowledge.py      # Darabolás, tárolás és keresés a ChromaDB-ben
 │   │   └── vision_rag.py     # Tudásbázisra épülő képelemzés
