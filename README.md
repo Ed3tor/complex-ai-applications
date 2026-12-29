@@ -169,7 +169,7 @@ graph LR
 ## ⚠️ Ismert jelenségek (Hibatűrés)
 
 Mivel az alkalmazás élő felhőszolgáltatásra (Groq API) támaszkodik, előfordulhatnak átmeneti hibák.
-* `429`: elérted a Groq kéréskorlátját. Egy képelemzés két kérést használ. A saját korlátaidat a [Groq Console](https://console.groq.com/settings/limits) mutatja.
+* `429`: elérted a Groq kéréskorlátját. Egy képelemzés két kérést és nagyjából 4000 bemeneti tokent használ. Az ingyenes csomagban a látó modell korlátja a próbánk idején percenként 7000 bemeneti token és naponta 100 kérés volt, ezért gyors egymásutánban a második kép fél percig is várhat: a kliens magától újrapróbálja. A saját korlátaidat a [Groq Console](https://console.groq.com/settings/limits) mutatja.
 * `503`: a Groq átmenetileg nem érhető el, vagy hiányzik a `GROQ_API_KEY`.
 * `502`: a Groq elutasította a kérést (például rossz a kulcs), vagy a modell hibás szerkezetű választ adott.
 * A Geminivel készült korábbi vektorok nem használhatók tovább, a dokumentumokat újra fel kell tölteni.

@@ -39,6 +39,8 @@ async def ask_json(
     completion = await client.chat.completions.create(
         model=model,
         messages=messages,
+        # Alapértéken a látó modell magyartalan leírást és szétfolyó keresőkifejezést adott.
+        temperature=0,
         response_format={
             "type": "json_schema",
             "json_schema": {

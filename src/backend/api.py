@@ -307,6 +307,7 @@ async def extract_graph(doc: GraphDocumentInput, request: Request):
         "target_label": "Entitás 2 típusa",
         "relationship": "KAPCSOLAT_TÍPUSA (Csupa nagybetűvel, pl. HASZNÁLJA, FELESÉGE, RÉSZE)"
     }}
+    A kapcsolat a source felől a target felé mutat: a source a cselekvő. Például "A regényt Jókai írta": Jókai -> ÍRTA -> regény.
 
     Szöveg:
     {doc.text}

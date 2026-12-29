@@ -76,6 +76,16 @@ async def test_answer_is_built_from_matching_knowledge(
     assert len(images_sent(final_request)) == 1
 
 
+async def test_structured_answers_are_requested_without_randomness(
+        groq_stub, collection, embed, png_bytes):
+    groq_stub.will_reply(SEEN, {"answer": "Egy hibaüzenet.", "used_sources": []})
+
+    await vision_rag.analyze_image(
+        groq_stub.client, collection, embed, png_bytes, "Mi ez?")
+
+    assert [request["temperature"] for request in groq_stub.requests] == [0, 0]
+
+
 async def test_without_matching_knowledge_the_image_is_still_answered(
         groq_stub, collection, embed, png_bytes):
     await knowledge.add_document(collection, embed, "A leves alapja a paprika.")
