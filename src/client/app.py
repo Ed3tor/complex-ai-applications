@@ -6,6 +6,14 @@ from streamlit_agraph import agraph, Node, Edge, Config
 
 API_BASE_URL = "http://127.0.0.1:8000"
 
+
+def error_detail(response):
+    """A backend magyarázó üzenete, ha van; különben a nyers válasz."""
+    try:
+        return response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        return response.text
+
 st.set_page_config(page_title="MI RAG Rendszer",
                    page_icon="🤖", layout="centered")
 
@@ -128,9 +136,8 @@ with tab2:
 
                         st.session_state.chat_history.append(
                             {"role": "model", "content": llm_reply})
-                    elif response.status_code == 503:
-                        st.warning(
-                            "⚠️ Az MI szerverei jelenleg nagyon leterheltek. Kérlek, várj pár másodpercet, és próbáld újra!")
+                    elif response.status_code in (429, 503):
+                        st.warning(f"⚠️ {error_detail(response)}")
                     else:
                         st.error(
                             f"Hiba a szerver oldalon: {response.text}")
@@ -139,7 +146,7 @@ with tab2:
 
 with tab4:
     st.header("👁️ Számítógépes Látás (Vision)")
-    st.write("Tölts fel egy képet, és tedd fel a kérdésed! (Például: 'Írd le, mi van a képen', vagy 'Készíts JSON-t ebből a számlából')")
+    st.write("Tölts fel egy képet, és tedd fel a kérdésed! A válasz a képre és a **Dokumentum Feltöltés** fülön megadott tudásra épül. (Például: egy hibaüzenet képernyőképéhez 'Mit jelent ez, és hogyan javítsam?')")
 
     uploaded_file = st.file_uploader(
         "Válassz egy képet...", type=["jpg", "jpeg", "png"])
@@ -152,7 +159,7 @@ with tab4:
             "Mit szeretnél tudni a képről?", value="Röviden foglald össze, mi látható ezen a képen.")
 
         if st.button("Kép Elemzése 🚀", type="primary"):
-            with st.spinner('A Gemini Vision elemzi a képet...'):
+            with st.spinner('Kép elemzése és keresés a tudásbázisban...'):
                 try:
                     files = {
                         "file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)
@@ -174,22 +181,40 @@ with tab4:
                         st.markdown("### Eredmény:")
                         st.info(res_data.get("response"))
 
+                        sources = res_data.get("sources", [])
+                        if sources:
+                            st.markdown("### 📚 Források a tudásbázisból")
+                            for number, source in enumerate(sources, 1):
+                                label = "✅ felhasználva" if source["used"] else "➖ megtalálva, de nem kellett"
+                                with st.expander(
+                                        f"[{number}] {label} (távolság: {source['distance']:.2f})",
+                                        expanded=source["used"]):
+                                    st.write(source["text"])
+                        else:
+                            st.caption(
+                                "A tudásbázisban nem volt kapcsolódó dokumentum, a válasz csak a képre épül.")
+
+                        with st.expander("🔍 Kulisszatitkok: így keresett a rendszer"):
+                            st.write(
+                                f"**Amit a modell a képen látott:** {res_data.get('image_description')}")
+                            st.write(
+                                f"**Keresőkifejezés:** {res_data.get('search_query')}")
+
                         st.session_state.chat_history.append(
                             {"role": "user", "content": f"[Kép elemzése: {uploaded_file.name}] {vision_prompt}"})
                         st.session_state.chat_history.append(
                             {"role": "model", "content": res_data.get("response")})
 
-                    elif response.status_code == 503:
-                        st.warning(
-                            "A modell szerverei jelenleg leterheltek. Kérlek próbáld újra!")
+                    elif response.status_code in (429, 503):
+                        st.warning(f"⚠️ {error_detail(response)}")
                     else:
-                        st.error(f"Hiba a szerveren: {response.text}")
+                        st.error(f"Hiba a szerveren: {error_detail(response)}")
                 except Exception as e:
                     st.error(f"❌ Kapcsolódási hiba: {e}")
 
 with tab5:
     st.header("🕸️ Tudásgráf Építő és Megjelenítő")
-    st.write("Másolj be egy szöveget, és a Gemini kinyeri belőle az entitásokat, majd azonnal kirajzoljuk a gráfot!")
+    st.write("Másolj be egy szöveget, és az MI kinyeri belőle az entitásokat, majd azonnal kirajzoljuk a gráfot!")
 
     graph_text = st.text_area("Szöveg a gráf építéséhez:", height=150,
                               placeholder="Pl.: Harry Potter a Roxfortban tanul, amit Albus Dumbledore vezet. Dumbledore barátja Minerva McGalagony.")

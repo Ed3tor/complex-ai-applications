@@ -1,37 +1,67 @@
 
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
-from google import genai
+from pydantic import BaseModel, ConfigDict
 from dotenv import load_dotenv
 import chromadb
-import uuid
+import os
 from motor.motor_asyncio import AsyncIOMotorClient
 import datetime
-from google.genai.errors import APIError
+import groq
 from tenacity import retry, stop_after_attempt, wait_exponential
 from tenacity import wait_exponential
-import io
-from PIL import Image
-import json
 from neo4j import GraphDatabase, AsyncGraphDatabase
 from prometheus_fastapi_instrumentator import Instrumentator
 
 load_dotenv()
 
+# Ezek már importáláskor olvasnak környezeti változókat, ezért jönnek a load_dotenv() után.
+from src.backend import knowledge  # noqa: E402
+from src.backend.llm import (  # noqa: E402
+    TEXT_MODEL, InvalidModelOutput, ask_json, ask_text, create_groq_client, embed_texts)
+from src.backend.vision_rag import InvalidImage, analyze_image  # noqa: E402
+
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
+def to_http_error(error: Exception) -> HTTPException:
+    """A hiba okához illő HTTP státuszt ad, hogy a felület érthetően jelezhesse."""
+    if isinstance(error, HTTPException):
+        return error
+    if isinstance(error, InvalidImage):
+        return HTTPException(status_code=400, detail=str(error))
+    if isinstance(error, InvalidModelOutput):
+        return HTTPException(status_code=502, detail="A modell hibás szerkezetű választ adott. Próbáld újra!")
+    if isinstance(error, groq.RateLimitError):
+        return HTTPException(status_code=429, detail="Elérted a Groq kéréskorlátját. Várj egy kicsit, és próbáld újra!")
+    if isinstance(error, (groq.InternalServerError, groq.APIConnectionError)):
+        return HTTPException(status_code=503, detail="A Groq most nem érhető el. Próbáld újra később!")
+    if isinstance(error, groq.APIStatusError):
+        return HTTPException(status_code=502, detail=f"A Groq elutasította a kérést: {error.message}")
+    return HTTPException(status_code=500, detail=str(error))
+
+
+def get_groq_client(request: Request) -> groq.AsyncGroq:
+    client = request.app.state.groq_client
+    if client is None:
+        raise HTTPException(
+            status_code=503, detail="Hiányzik a GROQ_API_KEY a .env fájlból.")
+    return client
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    client = genai.Client()
-    app.state.gemini_client = client.aio
+    app.state.groq_client = create_groq_client()
 
-    mongo_client = AsyncIOMotorClient("mongodb://mongo:27017")
+    mongo_client = AsyncIOMotorClient(
+        os.getenv("MONGO_URI", "mongodb://mongo:27017"))
     app.state.mongo_client = mongo_client
     app.state.chat_collection = mongo_client["mi_kurzus"]["chat_history"]
 
     neo4j_driver = AsyncGraphDatabase.driver(
-        "bolt://neo4j:7687", auth=("neo4j", "password123"))
+        os.getenv("NEO4J_URI", "bolt://neo4j:7687"), auth=("neo4j", "password123"))
     app.state.neo4j_driver = neo4j_driver
 
     yield
@@ -48,8 +78,11 @@ class ChatInput(BaseModel):
 app = FastAPI(lifespan=lifespan, title="RAG, FastAPI és ChromaDB példa", version="1.0.0",
               description="Ez egy egyszerű példa a Retrieval-Augmented Generation (RAG) megvalósítására FastAPI és ChromaDB segítségével.")
 Instrumentator().instrument(app).expose(app)
-chroma_client = chromadb.PersistentClient(path="./chroma_db")
-collection = chroma_client.get_or_create_collection(name="kurzus_tudasbazis")
+chroma_client = chromadb.PersistentClient(
+    path=os.getenv("CHROMA_PATH", "./chroma_db"))
+# Új név: a korábbi, Geminivel készült vektorok mérete eltér, nem keverhetők.
+collection = chroma_client.get_or_create_collection(
+    name="kurzus_tudasbazis_multilingual", metadata={"hnsw:space": "cosine"})
 
 
 class DocumentInput(BaseModel):
@@ -61,56 +94,39 @@ class QueryInput(BaseModel):
 
 
 @app.post("/add_document")
-async def add_document(doc: DocumentInput, request: Request):
-    """1. Lépés: Dokumentumok feltöltése és vektorizálása (Automatikus ID-val)"""
-    client = request.app.state.gemini_client
-
-    doc_id = str(uuid.uuid4())
+async def add_document(doc: DocumentInput):
+    """1. Lépés: Dokumentumok darabolása és vektorizálása (Automatikus ID-val)"""
+    if not doc.text.strip():
+        raise HTTPException(status_code=400, detail="A dokumentum üres.")
 
     try:
-        response = await client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=doc.text
-        )
-
-        embedding = response.embeddings[0].values
-
-        collection.add(
-            embeddings=[embedding],
-            documents=[doc.text],
-            ids=[doc_id]
-        )
+        doc_id, chunks = await knowledge.add_document(
+            collection, embed_texts, doc.text)
 
         return {
             "status": "ok",
             "doc_id": doc_id,
-            "message": "Dokumentum sikeresen vektorizálva és elmentve."
+            "chunks": chunks,
+            "message": f"Dokumentum sikeresen vektorizálva és elmentve ({chunks} részletben)."
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise to_http_error(e)
 
 
 @app.post("/ask_rag")
 async def ask_rag(query: QueryInput, request: Request):
     """2. Lépés: A tényleges RAG megvalósítása"""
-    client = request.app.state.gemini_client
+    client = get_groq_client(request)
 
     try:
-        query_response = await client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=query.prompt
-        )
-        query_embedding = query_response.embeddings[0].values
-
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=2
-        )
-
-        context = " ".join(results['documents'][0])
+        hits = await knowledge.search(collection, embed_texts, [query.prompt])
+        context = "\n".join(hit.text for hit in hits)
 
         if not context:
-            return {"response": "Nincs elegendő információ az adatbázisban a válaszhoz."}
+            return {
+                "retrieved_context": "",
+                "llm_response": "Nincs elegendő információ az adatbázisban a válaszhoz."
+            }
 
         augmented_prompt = f"""
         Válaszold meg a felhasználó kérdését a megadott kontextus alapján. 
@@ -121,17 +137,15 @@ async def ask_rag(query: QueryInput, request: Request):
         Kérdés: {query.prompt}
         """
 
-        response = await client.models.generate_content(
-            model="gemini-3.7-flash",
-            contents=augmented_prompt
-        )
+        answer = await ask_text(
+            client, [{"role": "user", "content": augmented_prompt}])
 
         return {
             "retrieved_context": context,
-            "llm_response": response.text
+            "llm_response": answer
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise to_http_error(e)
 
 
 @app.get("/list_documents")
@@ -140,20 +154,22 @@ def list_documents():
     try:
         results = collection.get()
 
-        docs = []
-        if results['ids']:
-            for i in range(len(results['ids'])):
-                docs.append({
-                    "id": results['ids'][i],
-                    "text": results['documents'][i]
-                })
+        chunks: dict[str, list[tuple[int, str]]] = {}
+        for metadata, text in zip(results["metadatas"], results["documents"]):
+            chunks.setdefault(metadata["doc_id"], []).append(
+                (metadata["chunk"], text))
+
+        docs = [
+            {"id": doc_id, "text": " ".join(text for _, text in sorted(parts))}
+            for doc_id, parts in chunks.items()
+        ]
 
         return {
             "total_documents": len(docs),
             "documents": docs
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise to_http_error(e)
 
 
 @app.get("/", include_in_schema=False)
@@ -165,7 +181,7 @@ def redirect_to_docs():
 @app.post("/chat")
 async def chat_with_memory(chat_input: ChatInput, request: Request):
     """3. Lépés: Állapottartó beszélgetés memóriával"""
-    gemini_client = request.app.state.gemini_client
+    groq_client = get_groq_client(request)
     collection = request.app.state.chat_collection
 
     try:
@@ -173,17 +189,16 @@ async def chat_with_memory(chat_input: ChatInput, request: Request):
             {"session_id": chat_input.session_id}).sort("timestamp", 1)
         history_docs = await cursor.to_list(length=100)
 
-        chat_history = []
-        for doc in history_docs:
-            chat_history.append(
-                {"role": doc["role"], "parts": [{"text": doc["content"]}]})
+        messages = [
+            {
+                "role": "user" if doc["role"] == "user" else "assistant",
+                "content": doc["content"]
+            }
+            for doc in history_docs
+        ]
+        messages.append({"role": "user", "content": chat_input.prompt})
 
-        chat_session = gemini_client.chats.create(
-            model="gemini-3.7-flash",
-            history=chat_history
-        )
-
-        response = await chat_session.send_message(chat_input.prompt)
+        answer = await ask_text(groq_client, messages)
 
         now = datetime.datetime.utcnow()
         await collection.insert_many([
@@ -196,17 +211,17 @@ async def chat_with_memory(chat_input: ChatInput, request: Request):
             {
                 "session_id": chat_input.session_id,
                 "role": "model",
-                "content": response.text,
+                "content": answer,
                 "timestamp": now + datetime.timedelta(milliseconds=1)
             }
         ])
 
         return {
             "session_id": chat_input.session_id,
-            "response": response.text
+            "response": answer
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise to_http_error(e)
 
 
 @app.post("/chat_with_image")
@@ -216,21 +231,20 @@ async def chat_with_image(
     prompt: str = Form(...),
     file: UploadFile = File(...)
 ):
-    """4. Lépés: Kép alapú RAG / Látvány-elemzés"""
-    gemini_client = request.app.state.gemini_client
-    collection = request.app.state.chat_collection
+    """4. Lépés: Képelemzés a tudásbázis releváns részleteivel kiegészítve"""
+    groq_client = get_groq_client(request)
+    chat_collection = request.app.state.chat_collection
+
+    if file.size and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413, detail="A kép legfeljebb 20 MB lehet.")
 
     try:
-        image_bytes = await file.read()
-        image = Image.open(io.BytesIO(image_bytes))
-
-        response = await gemini_client.models.generate_content(
-            model="gemini-3.5-flash",
-            contents=[image, prompt]
-        )
+        analysis = await analyze_image(
+            groq_client, collection, embed_texts, await file.read(), prompt)
 
         now = datetime.datetime.utcnow()
-        await collection.insert_many([
+        await chat_collection.insert_many([
             {
                 "session_id": session_id,
                 "role": "user",
@@ -240,34 +254,52 @@ async def chat_with_image(
             {
                 "session_id": session_id,
                 "role": "model",
-                "content": response.text,
+                "content": analysis.answer,
                 "timestamp": now + datetime.timedelta(milliseconds=1)
             }
         ])
 
         return {
             "session_id": session_id,
-            "response": response.text,
-            "filename": file.filename
+            "response": analysis.answer,
+            "filename": file.filename,
+            "image_description": analysis.description,
+            "search_query": analysis.search_query,
+            "sources": [asdict(source) for source in analysis.sources]
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise to_http_error(e)
 
 
 class GraphDocumentInput(BaseModel):
     text: str
 
 
+class Relation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    source_label: str
+    target: str
+    target_label: str
+    relationship: str
+
+
+class RelationList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    relations: list[Relation]
+
+
 @app.post("/extract_graph")
 async def extract_graph(doc: GraphDocumentInput, request: Request):
     """5. Lépés: Gráf alapú Tudáskinyerés (GraphRAG)"""
-    gemini_client = request.app.state.gemini_client
+    groq_client = get_groq_client(request)
     neo4j_driver = request.app.state.neo4j_driver
 
     extraction_prompt = f"""
     Az alábbi szövegből nyerj ki entitásokat (személyek, helyszínek, technológiák, fogalmak) és a köztük lévő logikai vagy cselekvési kapcsolatokat. 
-    A kimeneted KIZÁRÓLAG egy érvényes JSON tömb (array) legyen, semmi más szöveg.
-    A JSON tömb minden eleme egy objektum legyen ezzel a struktúrával:
+    A "relations" lista minden eleme egy objektum legyen ezzel a struktúrával:
     {{
         "source": "Entitás 1 neve",
         "source_label": "Entitás 1 típusa (pl. Person, Technology, Concept)",
@@ -281,18 +313,10 @@ async def extract_graph(doc: GraphDocumentInput, request: Request):
     """
 
     try:
-        response = await gemini_client.models.generate_content(
-            model="gemini-3.5-flash",
-            contents=extraction_prompt
-        )
-
-        raw_text = response.text.strip()
-        if raw_text.startswith("```json"):
-            raw_text = raw_text[7:-3]
-        elif raw_text.startswith("```"):
-            raw_text = raw_text[3:-3]
-
-        relations = json.loads(raw_text.strip())
+        extracted = await ask_json(
+            groq_client, TEXT_MODEL,
+            [{"role": "user", "content": extraction_prompt}], RelationList)
+        relations = [relation.model_dump() for relation in extracted.relations]
 
         async with neo4j_driver.session() as session:
             for rel in relations:
@@ -314,4 +338,4 @@ async def extract_graph(doc: GraphDocumentInput, request: Request):
         }
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise to_http_error(e)
