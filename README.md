@@ -60,47 +60,38 @@ A projekt a legmodernebb ipari standardokra (Docker Compose) épül:
 
 ## Fejlesztői Környezet Indítása
 
-### 1. Előfeltételek és Beállítások
-Győződj meg róla, hogy a VS Code-ban a DevContainer felépült (a Docker Compose alapján). 
-Létre kell hoznod egy `.env` nevű fájlt a projekt gyökerében (minta: `.env.example`). Kulcsot a [Groq Console](https://console.groq.com/keys) oldalán kérhetsz:
-```env
-GROQ_API_KEY=ide_masold_a_sajat_groq_kulcsod
-```
-> Kulcs nélkül is elindul a backend, de az MI-végpontok `503` hibával jelzik, hogy hiányzik.
+A projekt a VS Code DevContainerében fut. Minden parancsot az ottani terminálban adj ki, mert az adatbázisok csak a konténerek közös hálózatán érhetők el a beállított néven.
 
-## 2. Csatlakozás a MongoDB-hez (VS Code Plugin)
-Nem kell vaktában kódolnod! A DevContainer tartalmaz egy hivatalos MongoDB kiterjesztést.
+1. **Kulcs:** hozz létre egy `.env` fájlt a projekt gyökerében (minta: `.env.example`). Kulcsot a [Groq Console](https://console.groq.com/keys) oldalán kérhetsz.
+   ```env
+   GROQ_API_KEY=ide_masold_a_sajat_groq_kulcsod
+   ```
+   Kulcs nélkül is elindul a backend, de az MI-végpontok `503` hibával jelzik, hogy hiányzik.
 
-Kattints a VS Code bal oldali sávjában a MongoDB (falevél) ikonra.
+2. **Konténerek:** nyisd meg a mappát VS Code-ban, és válaszd a *Dev Containers: Reopen in Container* parancsot. Ez elindítja az összes szolgáltatást, és telepíti a függőségeket.
 
-Kattints az Add Connection gombra.
+3. **Backend:** az első terminálban.
+   ```bash
+   make run-api
+   ```
 
-A fenti parancssorba írd be: mongodb://mongo:27017 majd nyomj Entert.
-> (Megjegyzés: A Docker belső hálózata miatt a host nevünk mongo, nem pedig localhost!)
+4. **Tudásbázis:** egy második terminálban, futó backend mellett. Elég egyszer.
+   ```bash
+   make seed
+   ```
 
-## 3. A Szolgáltatások Futtatása (Makefile)
-A backendet és a frontendet két külön terminálablakban kell futtatnod!
+5. **Felület:** ugyanebben a második terminálban.
+   ```bash
+   make run-app
+   ```
 
-A Backend API indítása:
-Nyiss egy terminált, és add ki az alábbi parancsot (indul a `http://localhost:8000` címen).
-```bash
-make run-api
-```
-
-UI indítása:
-Nyiss egy ÚJ terminálablakot (a + ikonnal), és indítsd el a felhasználói felületet:
-
-```bash
-make run-app
-```
-
-> Ez automatikusan megnyitja a böngészőben a Streamlit alkalmazást (jellemzően a http://localhost:8501 címen).
-
-A tudásbázis betöltése (futó backend mellett, egyszer kell):
-
-```bash
-make seed
-```
+| Mi | Cím |
+|---|---|
+| Felület | http://localhost:8501 |
+| API leírás | http://localhost:8000/docs |
+| Neo4j | http://localhost:9474 (`neo4j` / `password123`) |
+| Prometheus | http://localhost:9090 |
+| Grafana | http://localhost:3000 (`admin` / `admin`) |
 
 Tesztek (kulcs és adatbázis nélkül is futnak):
 
@@ -108,7 +99,13 @@ Tesztek (kulcs és adatbázis nélkül is futnak):
 make test
 ```
 
-### 3. Multimodális Gépi Látás tudásbázissal (Image RAG)
+A MongoDB tartalmát a VS Code MongoDB bővítményével nézheted meg, a kapcsolat címe `mongodb://mongo:27017`.
+
+---
+
+## Modulok
+
+### Multimodális Gépi Látás tudásbázissal (Image RAG)
 ```mermaid
 sequenceDiagram
     actor User as Felhasználó (Streamlit)
@@ -132,7 +129,7 @@ sequenceDiagram
 
 A kép szöveges vektorokkal közvetlenül nem vethető össze, ezért az első hívás leírja, a második már a képpel és a forrásokkal együtt válaszol. A modell válaszát Pydantic ellenőrzi, a nem létező forrásszámokat eldobjuk.
 
-### 4. Tudásgráfok és GraphRAG (Neo4j)
+### Tudásgráfok és GraphRAG (Neo4j)
 A vektorok jók a szemantikai hasonlóság keresésére, de a pontos relációk (pl. "Ki kinek a felettese?") megtalálásához hálózatokra van szükség. A bemeneti szövegekből az MI entitás-kapcsolat hármasokat (Triples) nyer ki, amelyeket egy **Neo4j gráfadatbázisban** tárolunk, a felületen pedig a `streamlit-agraph` segítségével vizuálisan, interaktívan is megjelenítünk.
 
 ```mermaid
@@ -143,7 +140,7 @@ graph LR
     C -->|Vizuális Render| E[Streamlit UI - Agraph]
 ```
 
-### 5. Diagnosztikai ügynök
+### Diagnosztikai ügynök
 A **Diagnosztika** fülön leírt problémához a modell eszközöket hív, amíg meg nem találja az okot. A lépések élőben látszanak.
 
 ```mermaid

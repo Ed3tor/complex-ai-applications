@@ -4,6 +4,7 @@
 2. Ezzel, a képen látható szöveggel és a kérdéssel keresünk a ChromaDB-ben.
 3. A modell a kép és a talált források alapján válaszol, és megjelöli, mit használt fel.
 """
+import asyncio
 import base64
 import io
 from dataclasses import dataclass
@@ -102,7 +103,8 @@ Kérdés: {question}"""
 async def analyze_image(
     client: AsyncGroq, collection, embed: Embedder, image_bytes: bytes, question: str
 ) -> ImageAnalysis:
-    data_url = to_data_url(image_bytes)
+    # Egy nagy kép átalakítása lassú lehet, ezért külön szálon fut.
+    data_url = await asyncio.to_thread(to_data_url, image_bytes)
     seen = await _observe(client, data_url, question)
     hits = await search(
         collection, embed, [seen.search_query, seen.visible_text, question])

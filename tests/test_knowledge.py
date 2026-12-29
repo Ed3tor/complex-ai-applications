@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from src.backend import knowledge
@@ -100,3 +102,19 @@ async def test_real_model_separates_hungarian_topics(collection):
 
     assert [hit.text[:9] for hit in error_hits] == ["A 401 Una"]
     assert cat_hits == []
+
+
+async def test_database_work_does_not_block_other_requests(collection, embed):
+    threads = []
+
+    class Recorder:
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                threads.append(threading.current_thread())
+                return getattr(collection, name)(*args, **kwargs)
+            return call
+
+    await knowledge.add_document(Recorder(), embed, "Kulcs", "Az api kulcs hibás.")
+    await knowledge.search(Recorder(), embed, ["api kulcs"])
+
+    assert threads and threading.main_thread() not in threads

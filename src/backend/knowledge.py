@@ -1,4 +1,5 @@
 """Tudásbázis: dokumentumok darabolása, tárolása és szemantikai keresése."""
+import asyncio
 import re
 import uuid
 from collections.abc import Awaitable, Callable
@@ -56,7 +57,9 @@ async def add_document(
     """Visszaadja a dokumentum azonosítóját és a darabok számát."""
     chunks = split_text(text)
     doc_id = str(uuid.uuid4())
-    collection.add(
+    # A ChromaDB hívásai szinkronok, külön szálon nem tartják fel a többi kérést.
+    await asyncio.to_thread(
+        collection.add,
         ids=[f"{doc_id}:{i}" for i in range(len(chunks))],
         documents=chunks,
         # A címmel együtt vektorizálunk, így a rövid szövegek is jobban megtalálhatók.
@@ -72,24 +75,31 @@ async def search(
 ) -> list[Hit]:
     """Több megfogalmazással keres, és darabonként a legjobb találatot tartja meg."""
     queries = [query for query in queries if query.strip()]
-    if not queries or collection.count() == 0:
+    if not queries or await asyncio.to_thread(collection.count) == 0:
         return []
 
-    results = collection.query(
+    results = await asyncio.to_thread(
+        collection.query,
         query_embeddings=await embed(queries),
         n_results=limit,
         include=["documents", "metadatas", "distances"],
     )
 
+    # A ChromaDB minden kereséshez külön találati listát ad: results["ids"][q][i].
     best: dict[str, Hit] = {}
-    for ids, texts, metadatas, distances in zip(
-        results["ids"], results["documents"], results["metadatas"], results["distances"]
-    ):
-        for chunk_id, text, metadata, distance in zip(ids, texts, metadatas, distances):
+    for q in range(len(queries)):
+        for i, chunk_id in enumerate(results["ids"][q]):
+            distance = results["distances"][q][i]
+            metadata = results["metadatas"][q][i]
             if distance > MAX_DISTANCE:
                 continue
+            # Ugyanazt a darabot több keresés is megtalálhatja, a közelebbi marad.
             if chunk_id not in best or distance < best[chunk_id].distance:
                 best[chunk_id] = Hit(
-                    metadata["doc_id"], metadata["title"], text, distance)
+                    doc_id=metadata["doc_id"],
+                    title=metadata["title"],
+                    text=results["documents"][q][i],
+                    distance=distance,
+                )
 
     return sorted(best.values(), key=lambda hit: hit.distance)[:limit]

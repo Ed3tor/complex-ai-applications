@@ -137,6 +137,13 @@ def test_rag_answers_from_the_matching_document(server, groq_stub):
         groq_stub.requests[0], ensure_ascii=False)
 
 
+def test_empty_rag_answer_is_an_error(server, groq_stub):
+    server.post("/add_document", json={"title": "Kulcs", "text": "Az api kulcs titkos."})
+    groq_stub.will_reply("  ")
+
+    assert server.post("/ask_rag", json={"prompt": "Milyen az api kulcs?"}).status_code == 502
+
+
 def test_rag_without_matching_document_does_not_call_the_model(server, groq_stub):
     data = server.post("/ask_rag", json={"prompt": "Mi az a mongodb?"}).json()
 
@@ -259,6 +266,30 @@ def test_graph_relations_are_saved(server, groq_stub):
     query, params = api.app.state.neo4j_driver.queries[0]
     assert "(a:`Person`" in query and "[r:`HASZNÁLJA`]" in query
     assert params == {"source_name": "Kata", "target_name": "Python"}
+
+
+@pytest.mark.parametrize("field, value", [
+    ("source", ""), ("target", "  "), ("source_label", ""), ("relationship", ""),
+    ("target_label", "Technology`) DETACH DELETE a //"),
+])
+def test_incomplete_or_unsafe_relation_is_not_saved(server, groq_stub, field, value):
+    good = {"source": "Kata", "source_label": "Person", "target": "Python",
+            "target_label": "Technology", "relationship": "HASZNÁLJA"}
+    groq_stub.will_reply({"relations": [good, {**good, field: value}]})
+
+    response = server.post("/extract_graph", json={"text": "Kata Pythont használ."})
+
+    assert response.status_code == 502
+    assert api.app.state.neo4j_driver.queries == []
+
+
+def test_text_without_relations_is_not_reported_as_a_find(server, groq_stub):
+    groq_stub.will_reply({"relations": []})
+
+    data = server.post("/extract_graph", json={"text": "Szia!"}).json()
+
+    assert data["extracted_data"] == []
+    assert data["message"] == "Nem találtam kapcsolatot a szövegben."
 
 
 def diagnose(server):

@@ -70,6 +70,15 @@ async def test_malformed_diagnosis_can_be_corrected(groq_stub):
     assert (await run(groq_stub))[-1]["type"] == "diagnosis"
 
 
+@pytest.mark.parametrize("change", [{"cause": "  "}, {"solution": ["Indítsd el.", ""]}])
+async def test_blank_diagnosis_is_sent_back(groq_stub, change):
+    blank = ToolCall("submit_diagnosis", {**submit().arguments, **change})
+    groq_stub.will_reply(ToolCall("check_services", {}), blank, submit())
+
+    assert (await run(groq_stub))[-1]["cause"] == "Nem fut a MongoDB."
+    assert len(groq_stub.requests) == 3
+
+
 async def test_plain_text_reply_is_steered_back_to_the_tools(groq_stub):
     groq_stub.will_reply("Szerintem a MongoDB.", ToolCall("check_services", {}), submit())
 

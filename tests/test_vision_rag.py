@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import threading
 
 import pytest
 from PIL import Image
@@ -125,3 +126,20 @@ async def test_empty_answer_is_an_error(groq_stub, collection, embed, png_bytes)
     with pytest.raises(llm.InvalidModelOutput):
         await vision_rag.analyze_image(
             groq_stub.client, collection, embed, png_bytes, "Mi ez?")
+
+
+async def test_image_processing_does_not_block_other_requests(
+        groq_stub, collection, embed, png_bytes, monkeypatch):
+    threads = []
+    original = vision_rag.to_data_url
+
+    def recorder(image_bytes):
+        threads.append(threading.current_thread())
+        return original(image_bytes)
+
+    monkeypatch.setattr(vision_rag, "to_data_url", recorder)
+    groq_stub.will_reply(SEEN, {"answer": "Rossz a kulcs.", "used_sources": []})
+
+    await vision_rag.analyze_image(groq_stub.client, collection, embed, png_bytes, "Mi a baj?")
+
+    assert threads and threading.main_thread() not in threads

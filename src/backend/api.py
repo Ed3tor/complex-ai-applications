@@ -6,7 +6,7 @@ from fastapi.exception_handlers import (
     http_exception_handler, request_validation_exception_handler)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import RedirectResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from dotenv import load_dotenv
 import chromadb
 import os
@@ -29,7 +29,8 @@ from src.backend import config, knowledge  # noqa: E402
 from src.backend.agent import diagnose  # noqa: E402
 from src.backend.diagnostics import ErrorLog, Toolbox, describe  # noqa: E402
 from src.backend.llm import (  # noqa: E402
-    TEXT_MODEL, GroundedAnswer, InvalidModelOutput, ask_json, ask_text, create_groq_client, embed_texts)
+    TEXT_MODEL, FilledText, GroundedAnswer, InvalidModelOutput, ask_json, ask_text,
+    create_groq_client, embed_texts)
 from src.backend.vision_rag import InvalidImage, analyze_image  # noqa: E402
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -335,11 +336,19 @@ class GraphDocumentInput(BaseModel):
 class Relation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: str
-    source_label: str
-    target: str
-    target_label: str
-    relationship: str
+    source: FilledText
+    source_label: FilledText
+    target: FilledText
+    target_label: FilledText
+    relationship: FilledText
+
+    @field_validator("source_label", "target_label", "relationship")
+    @classmethod
+    def no_backtick(cls, value: str) -> str:
+        """Ezek a Cypher lekérdezés szövegébe kerülnek, ott a ` lezárná a nevet."""
+        if "`" in value:
+            raise ValueError("nem lehet benne ` karakter")
+        return value
 
 
 class RelationList(BaseModel):
@@ -375,6 +384,13 @@ async def extract_graph(doc: GraphDocumentInput, request: Request):
             groq_client, TEXT_MODEL,
             [{"role": "user", "content": extraction_prompt}], RelationList)
         relations = [relation.model_dump() for relation in extracted.relations]
+
+        if not relations:
+            return {
+                "status": "ok",
+                "message": "Nem találtam kapcsolatot a szövegben.",
+                "extracted_data": []
+            }
 
         async with neo4j_driver.session() as session:
             for rel in relations:

@@ -7,7 +7,7 @@ from groq import AsyncGroq, BadRequestError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.backend.diagnostics import Toolbox, tool_definition
-from src.backend.llm import TEXT_MODEL, InvalidModelOutput
+from src.backend.llm import TEXT_MODEL, FilledText, InvalidModelOutput
 
 MAX_TURNS = 7
 SUBMIT = "submit_diagnosis"
@@ -26,86 +26,124 @@ A végén hívd meg a submit_diagnosis eszközt, magyarul, tegezve, tömören.""
 class Diagnosis(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    cause: str = Field(min_length=1, description="A hiba oka 1-2 mondatban")
-    solution: list[str] = Field(description="Teendők sorrendben, mindegyik egy rövid mondat")
+    cause: FilledText = Field(description="A hiba oka 1-2 mondatban")
+    solution: list[FilledText] = Field(description="Teendők sorrendben, mindegyik egy rövid mondat")
     evidence: list[int] = Field(description="Azoknak a vizsgálati lépéseknek a száma (step), amelyekből ez következik")
     confidence: Literal["biztos", "valószínű", "bizonytalan"]
 
 
-async def _ask(client: AsyncGroq, messages: list[dict], tools: list[dict], must_submit: bool):
+async def _ask(client: AsyncGroq, messages: list[dict], tools: list[dict], last_turn: bool):
+    """Egy kör: a modell megkapja az eddigieket, és kéri a következő eszközt."""
+    if last_turn:
+        # Az utolsó körben már nem választhat, diagnózist kell adnia.
+        tool_choice = {"type": "function", "function": {"name": SUBMIT}}
+    else:
+        tool_choice = "auto"
+
     completion = await client.chat.completions.create(
         model=TEXT_MODEL,
         messages=messages,
         tools=tools,
-        tool_choice={"type": "function", "function": {"name": SUBMIT}} if must_submit else "auto",
+        tool_choice=tool_choice,
         temperature=0,
         include_reasoning=False,
     )
     return completion.choices[0].message
 
 
-def _accept(arguments: str, steps: int) -> Diagnosis:
+def _check_diagnosis(arguments: str, step_count: int) -> Diagnosis:
     """Vizsgálat nélkül nincs diagnózis, létező bizonyíték nélkül pedig nem lehet biztos."""
-    if steps == 0:
+    if step_count == 0:
         raise ValueError("Előbb vizsgálj meg valamit egy eszközzel.")
+
     diagnosis = Diagnosis.model_validate_json(arguments)
-    diagnosis.evidence = [n for n in diagnosis.evidence if 1 <= n <= steps]
+    # Csak olyan lépésre hivatkozhat, amelyik tényleg megtörtént.
+    diagnosis.evidence = [n for n in diagnosis.evidence if 1 <= n <= step_count]
     if not diagnosis.evidence:
         diagnosis.confidence = "bizonytalan"
     return diagnosis
 
 
-async def diagnose(client: AsyncGroq, toolbox: Toolbox, problem: str) -> AsyncIterator[dict]:
-    """Minden vizsgálati lépést azonnal visszaad, a végén a diagnózist."""
-    tools = toolbox.definitions + [
-        tool_definition(SUBMIT, Diagnosis, "A végső diagnózis leadása.")]
-    messages = [{"role": "system", "content": INSTRUCTIONS},
-                {"role": "user", "content": problem}]
-    steps = 0
-    seen = set()
-
-    for turn in range(1, MAX_TURNS + 1):
-        try:
-            message = await _ask(client, messages, tools, must_submit=turn == MAX_TURNS)
-        except BadRequestError as error:
-            if "tool_use_failed" not in str(error):
-                raise
-            messages.append({"role": "user", "content": f"Hibás eszközhívás. {STEER}"})
-            continue
-        if not message.tool_calls:
-            messages += [{"role": "assistant", "content": message.content or ""},
-                         {"role": "user", "content": STEER}]
-            continue
-
-        messages.append({
-            "role": "assistant", "content": message.content or "",
-            "tool_calls": [call.model_dump() for call in message.tool_calls]})
-        for call in message.tool_calls:
-            name, arguments = call.function.name, call.function.arguments
-            if name == SUBMIT:
-                try:
-                    diagnosis = _accept(arguments, steps)
-                    yield {"type": "diagnosis", **diagnosis.model_dump()}
-                    return
-                except (ValidationError, ValueError) as error:
-                    answer = {"error": str(error)}
-            elif (name, arguments) in seen:
-                answer = {"error": "Ezt már megnézted, használd a korábbi eredményt."}
-            else:
-                seen.add((name, arguments))
-                steps += 1
-                result = await toolbox.run(name, arguments)
-                yield {"type": "step", "number": steps, "tool": name,
-                       "arguments": _readable(arguments), "result": result}
-                answer = {"step": steps, "result": result}
-            messages.append({"role": "tool", "tool_call_id": call.id,
-                             "content": json.dumps(answer, ensure_ascii=False)})
-
-    raise InvalidModelOutput("Az ügynök nem jutott diagnózisra.")
+def _tool_result(call_id: str, content: dict) -> dict:
+    """Az eszköz eredménye olyan üzenetként, amilyet a modell vár."""
+    return {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": json.dumps(content, ensure_ascii=False),
+    }
 
 
-def _readable(arguments: str) -> dict:
+def _parse_arguments(arguments: str) -> dict:
+    """A felületen megjelenő paraméterek; hibás JSON esetén a nyers szöveg."""
     try:
         return json.loads(arguments or "{}")
     except json.JSONDecodeError:
         return {"hibás": arguments}
+
+
+async def diagnose(client: AsyncGroq, toolbox: Toolbox, problem: str) -> AsyncIterator[dict]:
+    """Az ügynök ciklusa. Minden vizsgálati lépést azonnal visszaad, a végén a diagnózist."""
+    submit_tool = tool_definition(SUBMIT, Diagnosis, "A végső diagnózis leadása.")
+    tools = toolbox.definitions + [submit_tool]
+    messages = [
+        {"role": "system", "content": INSTRUCTIONS},
+        {"role": "user", "content": problem},
+    ]
+    step_count = 0
+    previous_calls = set()
+
+    for turn in range(1, MAX_TURNS + 1):
+        # 1. A modell eldönti, mi legyen a következő lépés.
+        try:
+            message = await _ask(client, messages, tools, last_turn=(turn == MAX_TURNS))
+        except BadRequestError as error:
+            if "tool_use_failed" not in str(error):
+                raise
+            # Nem létező eszközt hívott: szólunk neki, és jöhet a következő kör.
+            messages.append({"role": "user", "content": f"Hibás eszközhívás. {STEER}"})
+            continue
+
+        if not message.tool_calls:
+            # Eszközhívás helyett szöveggel válaszolt.
+            messages.append({"role": "assistant", "content": message.content or ""})
+            messages.append({"role": "user", "content": STEER})
+            continue
+
+        messages.append({
+            "role": "assistant",
+            "content": message.content or "",
+            "tool_calls": [call.model_dump() for call in message.tool_calls],
+        })
+
+        # 2. Lefuttatjuk, amit kért, és az eredményt visszaadjuk neki.
+        for call in message.tool_calls:
+            name = call.function.name
+            arguments = call.function.arguments
+
+            if name == SUBMIT:
+                try:
+                    diagnosis = _check_diagnosis(arguments, step_count)
+                except (ValidationError, ValueError) as error:
+                    messages.append(_tool_result(call.id, {"error": str(error)}))
+                    continue
+                yield {"type": "diagnosis", **diagnosis.model_dump()}
+                return
+
+            if (name, arguments) in previous_calls:
+                messages.append(_tool_result(call.id, {
+                    "error": "Ezt már megnézted, használd a korábbi eredményt."}))
+                continue
+
+            previous_calls.add((name, arguments))
+            step_count += 1
+            result = await toolbox.run(name, arguments)
+            yield {
+                "type": "step",
+                "number": step_count,
+                "tool": name,
+                "arguments": _parse_arguments(arguments),
+                "result": result,
+            }
+            messages.append(_tool_result(call.id, {"step": step_count, "result": result}))
+
+    raise InvalidModelOutput("Az ügynök nem jutott diagnózisra.")

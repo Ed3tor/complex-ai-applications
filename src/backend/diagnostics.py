@@ -28,16 +28,21 @@ class ErrorLog:
 
     def add(self, endpoint: str, status: int, message: str):
         """Az egymás utáni azonos hibák egy bejegyzésbe kerülnek."""
-        key = (endpoint, status, message[:MAX_ERROR_CHARS])
-        count = self._entries.popleft()[2] if self._entries and self._entries[0][1] == key else 0
-        self._entries.appendleft((time.time(), key, count + 1))
+        error = {"endpoint": endpoint, "status": status, "message": message[:MAX_ERROR_CHARS]}
+
+        if self._entries and self._entries[0]["error"] == error:
+            self._entries[0]["count"] += 1
+            self._entries[0]["time"] = time.time()
+        else:
+            self._entries.appendleft({"error": error, "count": 1, "time": time.time()})
 
     def recent(self) -> list[dict]:
-        return [
-            {"seconds_ago": round(time.time() - at), "count": count,
-             "endpoint": endpoint, "status": status, "message": message}
-            for at, (endpoint, status, message), count in self._entries
-        ]
+        """A legfrissebb hiba van elöl."""
+        result = []
+        for entry in self._entries:
+            seconds_ago = round(time.time() - entry["time"])
+            result.append({"seconds_ago": seconds_ago, "count": entry["count"], **entry["error"]})
+        return result
 
 
 class NoArguments(BaseModel):
@@ -74,15 +79,48 @@ TOOLS: dict[str, tuple[type[BaseModel], str]] = {
 
 
 def tool_definition(name: str, arguments: type[BaseModel], description: str) -> dict:
-    return {"type": "function", "function": {
-        "name": name, "description": description, "parameters": arguments.model_json_schema()}}
+    """Az eszköz leírása abban a formában, ahogy a Groq várja."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": arguments.model_json_schema(),
+        },
+    }
 
 
 def describe(error: Exception) -> str:
+    """Rövid hibaszöveg a típussal együtt, pl. „ConnectError: connection refused”."""
     return f"{type(error).__name__}: {error}"[:MAX_ERROR_CHARS]
 
 
+def host_of(url: str) -> str:
+    """Csak a gép neve és a port, a címben lévő felhasználónév és jelszó nélkül."""
+    return urlsplit(url).netloc.split("@")[-1]
+
+
+def request_fields(operation: dict, schemas: dict) -> dict:
+    """Egy végpont kötelező és elhagyható mezői az OpenAPI leírásból."""
+    if "requestBody" not in operation:
+        return {}
+
+    # Egy végpont vagy JSON-t, vagy űrlapot vár, ezért az első (egyetlen) elem kell.
+    content = list(operation["requestBody"]["content"].values())[0]
+    # A mezőkre hivatkozás mutat, pl. "#/components/schemas/ChatInput".
+    schema_name = content["schema"]["$ref"].split("/")[-1]
+    schema = schemas[schema_name]
+
+    required = schema.get("required", [])
+    optional = [field for field in schema["properties"] if field not in required]
+    fields = {"required": required}
+    if optional:
+        fields["optional"] = optional
+    return fields
+
+
 async def probe(check: Awaitable) -> dict:
+    """Lefuttat egy ellenőrzést, és a hibát is eredményként adja vissza."""
     try:
         await asyncio.wait_for(check, PROBE_TIMEOUT)
         return {"ok": True}
@@ -108,9 +146,12 @@ class Toolbox:
         """Az eszköz hibája is eredmény: a modell abból is következtethet."""
         if name not in TOOLS:
             return {"error": f"Nincs ilyen eszköz: {name}"}
+
+        arguments_model, _ = TOOLS[name]
+        tool = getattr(self, name)  # pl. "read_errors" -> self.read_errors
         try:
-            parsed = TOOLS[name][0].model_validate_json(arguments or "{}")
-            return await getattr(self, name)(**parsed.model_dump())
+            parsed = arguments_model.model_validate_json(arguments or "{}")
+            return await tool(**parsed.model_dump())
         except ValidationError as error:
             return {"error": f"Hibás paraméter: {error.errors()[0]['msg']}"}
         except Exception as error:
@@ -121,16 +162,18 @@ class Toolbox:
         return response.raise_for_status()
 
     async def check_services(self) -> dict:
+        # Egyszerre indulnak, így egy leállt szolgáltatás nem tartja fel a többit.
         mongodb, neo4j, prometheus, grafana = await asyncio.gather(
             probe(self.mongo_client.admin.command("ping")),
             probe(self.neo4j_driver.verify_connectivity()),
             probe(self._get(f"{config.PROMETHEUS_URL}/-/healthy")),
             probe(self._get(f"{config.GRAFANA_URL}/api/health")),
         )
+        documents = await asyncio.to_thread(self.collection.count)
         return {
             "mongodb": mongodb,
             "neo4j": neo4j,
-            "chromadb": {"ok": True, "documents": self.collection.count()},
+            "chromadb": {"ok": True, "documents": documents},
             "prometheus": prometheus,
             "grafana": grafana,
         }
@@ -139,28 +182,45 @@ class Toolbox:
         return {"errors": self.errors.recent()}
 
     async def _query(self, promql: str) -> list[tuple[dict, float]]:
+        """Prometheus lekérdezés; (címkék, érték) párokat ad vissza."""
         response = await self._get(f"{config.PROMETHEUS_URL}/api/v1/query", query=promql)
-        return [(series["metric"], float(series["value"][1]))
-                for series in response.json()["data"]["result"]]
+        pairs = []
+        for series in response.json()["data"]["result"]:
+            _timestamp, value = series["value"]
+            pairs.append((series["metric"], float(value)))
+        return pairs
 
     async def read_metrics(self, minutes: int) -> dict:
-        window = f"[{minutes}m]"
-        up, counts, durations = await asyncio.gather(
+        # increase(...[30m]): mennyivel nőtt a számláló az elmúlt 30 percben.
+        request_count = f"sum by (handler, status) (increase(http_requests_total[{minutes}m]))"
+        total_time = f"sum by (handler) (increase(http_request_duration_seconds_sum[{minutes}m]))"
+        total_count = f"sum by (handler) (increase(http_request_duration_seconds_count[{minutes}m]))"
+
+        up, counts, averages = await asyncio.gather(
             self._query('up{job="fastapi-backend"}'),
-            self._query("sum by (handler, status) "
-                        f"(increase(http_requests_total{window}))"),
-            self._query("sum by (handler) "
-                        f"(increase(http_request_duration_seconds_sum{window})) / sum by (handler) "
-                        f"(increase(http_request_duration_seconds_count{window}))"),
+            self._query(request_count),
+            self._query(f"{total_time} / {total_count}"),
         )
+
         endpoints: dict[str, dict] = {}
         for labels, value in counts:
-            if round(value) and labels["handler"] != "/metrics":
-                endpoints.setdefault(labels["handler"], {})[labels["status"]] = round(value)
-        for labels, value in durations:
-            if labels["handler"] in endpoints and not math.isnan(value):
-                endpoints[labels["handler"]]["average_seconds"] = round(value, 2)
-        return {"backend_scraped": any(value == 1 for _, value in up), "endpoints": endpoints}
+            handler = labels["handler"]
+            count = round(value)
+            # A /metrics-et maga a Prometheus hívja, az nem érdekes.
+            if count == 0 or handler == "/metrics":
+                continue
+            if handler not in endpoints:
+                endpoints[handler] = {}
+            endpoints[handler][labels["status"]] = count
+
+        for labels, value in averages:
+            handler = labels["handler"]
+            # Ha nem volt kérés, a 0/0 osztás eredménye NaN.
+            if handler in endpoints and not math.isnan(value):
+                endpoints[handler]["average_seconds"] = round(value, 2)
+
+        backend_scraped = any(value == 1 for _, value in up)
+        return {"backend_scraped": backend_scraped, "endpoints": endpoints}
 
     async def read_config(self) -> dict:
         """A kulcsnak csak a megléte, a címeknek csak a host része kerül a modellhez."""
@@ -169,24 +229,19 @@ class Toolbox:
             "text_model": TEXT_MODEL,
             "vision_model": VISION_MODEL,
             "embedding_model": EMBEDDING_MODEL,
-            "mongodb": urlsplit(config.MONGO_URI).netloc.split("@")[-1],
-            "neo4j": urlsplit(config.NEO4J_URI).netloc.split("@")[-1],
+            "mongodb": host_of(config.MONGO_URI),
+            "neo4j": host_of(config.NEO4J_URI),
             "backend_in_container": os.path.exists("/.dockerenv"),
         }
 
     async def read_endpoints(self) -> dict:
+        """A FastAPI saját OpenAPI leírásából, ugyanebből készül a /docs oldal is."""
         spec = self.openapi()
+        schemas = spec["components"]["schemas"]
         endpoints = {}
         for path, methods in spec["paths"].items():
             for method, operation in methods.items():
-                fields = {}
-                for media in operation.get("requestBody", {}).get("content", {}).values():
-                    name = media["schema"]["$ref"].rsplit("/", 1)[-1]
-                    schema = spec["components"]["schemas"][name]
-                    required = schema.get("required", [])
-                    optional = [f for f in schema["properties"] if f not in required]
-                    fields = {"required": required} | ({"optional": optional} if optional else {})
-                endpoints[f"{method.upper()} {path}"] = fields
+                endpoints[f"{method.upper()} {path}"] = request_fields(operation, schemas)
         return endpoints
 
     async def search_knowledge(self, query: str) -> dict:

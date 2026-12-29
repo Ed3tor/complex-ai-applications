@@ -59,3 +59,18 @@ def test_failed_diagnosis_shows_the_reason(monkeypatch, response, message):
 
     assert [e.value for e in app.error] == [message]
     assert len(app.info) == 0
+
+
+def test_graph_without_relations_is_not_shown_as_success(monkeypatch):
+    message = "Nem találtam kapcsolatot a szövegben."
+    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(data={"documents": []}))
+    monkeypatch.setattr(requests, "post", lambda *a, **k: FakeResponse(
+        data={"message": message, "extracted_data": []}))
+    app = AppTest.from_file("../src/client/app.py", default_timeout=20).run()
+    next(t for t in app.text_area if t.label == "Szöveg" and "Streamlit" in t.placeholder).input("Szia!")
+    next(b for b in app.button if b.label == "Gráf rajzolása").click()
+    app.run()
+
+    assert not app.exception
+    assert len(app.success) == 0
+    assert message in [i.value for i in app.info]

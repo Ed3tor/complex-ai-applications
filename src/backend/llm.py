@@ -2,10 +2,10 @@
 import asyncio
 import os
 from functools import lru_cache
-from typing import TypeVar
+from typing import Annotated, TypeVar
 
 from groq import AsyncGroq
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError
 
 TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "openai/gpt-oss-120b")
 VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
@@ -20,19 +20,23 @@ class InvalidModelOutput(Exception):
     """A modell válasza nem a kért szerkezetű."""
 
 
+def _not_blank(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError("üres mező")
+    return value
+
+
+# Szöveg, amely nem lehet üres vagy csupa szóköz. A modell válaszainak ellenőrzéséhez.
+FilledText = Annotated[str, AfterValidator(_not_blank)]
+
+
 class GroundedAnswer(BaseModel):
     """Válasz a felhasznált források sorszámával."""
     model_config = ConfigDict(extra="forbid")
 
-    answer: str
+    answer: FilledText
     used_sources: list[int]
-
-    @field_validator("answer")
-    @classmethod
-    def not_empty(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("üres válasz")
-        return value
 
 
 def create_groq_client() -> AsyncGroq | None:
@@ -45,7 +49,10 @@ def create_groq_client() -> AsyncGroq | None:
 async def ask_text(client: AsyncGroq, messages: list[dict]) -> str:
     completion = await client.chat.completions.create(
         model=TEXT_MODEL, messages=messages, include_reasoning=False)
-    return completion.choices[0].message.content or ""
+    answer = completion.choices[0].message.content or ""
+    if not answer.strip():
+        raise InvalidModelOutput("A modell üres választ adott.")
+    return answer
 
 
 async def ask_json(

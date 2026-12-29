@@ -229,11 +229,10 @@ with tab5:
 
                     if response.status_code == 200:
                         data = response.json()
-                        st.success(f"✅ {data.get('message')}")
-
                         extracted_data = data.get("extracted_data", [])
 
                         if extracted_data:
+                            st.success(f"✅ {data.get('message')}")
                             nodes = []
                             edges = []
                             added_nodes = set()
@@ -281,8 +280,7 @@ with tab5:
                             with st.expander("Kapcsolatok táblázatban"):
                                 st.table(extracted_data)
                         else:
-                            st.info(
-                                "A modell nem talált egyértelmű kapcsolatokat a szövegben.")
+                            st.info(data.get("message"))
                     else:
                         st.error(f"Hiba a szerver oldalon: {response.text}")
                 except Exception as e:
