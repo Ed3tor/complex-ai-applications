@@ -61,6 +61,14 @@ def server(groq_stub, collection, embed, monkeypatch):
         yield client
 
 
+def reply(answer, used_sources=()):
+    return {"answer": answer, "used_sources": list(used_sources)}
+
+
+def conversation(request):
+    return [m for m in request["messages"] if m["role"] != "system"]
+
+
 def upload(server, content, prompt="Mi a baj?"):
     return server.post("/chat_with_image", data={"session_id": "s1", "prompt": prompt},
                        files={"file": ("kep.png", content, "image/png")})
@@ -83,8 +91,22 @@ def test_document_can_be_added_and_listed(server):
     assert added.json()["chunks"] == 1
     listed = server.get("/list_documents").json()
     assert listed["total_documents"] == 1
-    assert listed["documents"] == [
-        {"id": added.json()["doc_id"], "text": "Az api kulcs titkos."}]
+    assert listed["documents"] == [{
+        "id": added.json()["doc_id"], "title": "Az api kulcs titkos.",
+        "text": "Az api kulcs titkos."}]
+
+
+def test_document_keeps_its_title(server):
+    server.post("/add_document", json={"title": " Kulcskezelés ", "text": "Az api kulcs titkos."})
+
+    assert server.get("/list_documents").json()["documents"][0]["title"] == "Kulcskezelés"
+
+
+def test_long_text_without_title_gets_a_short_one(server):
+    server.post("/add_document", json={"text": "Az api kulcs titkos, ezért ne oszd meg senkivel, és ne tedd fel a GitHubra."})
+
+    title = server.get("/list_documents").json()["documents"][0]["title"]
+    assert title == "Az api kulcs titkos, ezért ne oszd meg…"
 
 
 def test_split_document_is_listed_once_in_original_order(server):
@@ -103,13 +125,13 @@ def test_empty_document_is_rejected(server):
 
 
 def test_rag_answers_from_the_matching_document(server, groq_stub):
-    server.post("/add_document", json={"text": "Az api kulcs titkos."})
+    server.post("/add_document", json={"title": "Kulcs", "text": "Az api kulcs titkos."})
     groq_stub.will_reply("Titkos.")
 
     data = server.post("/ask_rag", json={"prompt": "Milyen az api kulcs?"}).json()
 
     assert data["llm_response"] == "Titkos."
-    assert data["retrieved_context"] == "Az api kulcs titkos."
+    assert data["retrieved_context"] == "Kulcs: Az api kulcs titkos."
     assert "Az api kulcs titkos." in json.dumps(
         groq_stub.requests[0], ensure_ascii=False)
 
@@ -122,25 +144,66 @@ def test_rag_without_matching_document_does_not_call_the_model(server, groq_stub
 
 
 def test_chat_remembers_previous_messages(server, groq_stub):
-    groq_stub.will_reply("Szia Kata!", "Kata vagy.")
+    groq_stub.will_reply(reply("Szia Kata!"), reply("Kata vagy."))
 
     server.post("/chat", json={"session_id": "s1", "prompt": "Kata vagyok."})
     second = server.post("/chat", json={"session_id": "s1", "prompt": "Ki vagyok?"})
 
     assert second.json()["response"] == "Kata vagy."
-    assert groq_stub.requests[1]["messages"] == [
+    assert conversation(groq_stub.requests[1]) == [
         {"role": "user", "content": "Kata vagyok."},
         {"role": "assistant", "content": "Szia Kata!"},
         {"role": "user", "content": "Ki vagyok?"},
     ]
 
 
+def test_chat_uses_matching_documents(server, groq_stub):
+    server.post("/add_document", json={"title": "Kulcs", "text": "Az api kulcs 24 óráig él."})
+    server.post("/add_document", json={"title": "Recept", "text": "A leves alapja a paprika."})
+    groq_stub.will_reply(reply("24 óráig.", [1]))
+
+    data = server.post("/chat", json={"session_id": "s1", "prompt": "Meddig él az api kulcs?"}).json()
+
+    assert data["sources"] == ["Kulcs"]
+    system = groq_stub.requests[0]["messages"][0]
+    assert system["role"] == "system"
+    assert "[1] Kulcs: Az api kulcs 24 óráig él." in system["content"]
+    assert "paprika" not in system["content"]
+
+
+def test_chat_follow_up_finds_documents_through_the_previous_answer(server, groq_stub):
+    server.post("/add_document", json={"title": "Kulcs", "text": "Az api kulcs 24 óráig él."})
+    groq_stub.will_reply(reply("Rossz az api kulcs."), reply("24 óráig.", [1]))
+
+    server.post("/chat", json={"session_id": "s1", "prompt": "Mi a baj?"})
+    data = server.post("/chat", json={"session_id": "s1", "prompt": "És meddig él?"}).json()
+
+    assert data["sources"] == ["Kulcs"]
+
+
+def test_chat_lists_only_the_documents_it_used(server, groq_stub):
+    server.post("/add_document", json={"title": "Kulcs", "text": "Az api kulcs 24 óráig él."})
+    groq_stub.will_reply(reply("Nem tudom.", [5]))
+
+    data = server.post("/chat", json={"session_id": "s1", "prompt": "Ki kérte az api kulcsot?"}).json()
+
+    assert data["sources"] == []
+
+
+def test_chat_without_matching_document_has_no_sources(server, groq_stub):
+    groq_stub.will_reply(reply("Szia!"))
+
+    data = server.post("/chat", json={"session_id": "s1", "prompt": "Szia"}).json()
+
+    assert data["sources"] == []
+
+
 def test_image_answer_shows_its_sources_and_enters_the_chat_history(
         server, groq_stub, png_bytes):
     doc_id = server.post(
-        "/add_document", json={"text": "A 401 hiba: rossz az api kulcs."}).json()["doc_id"]
+        "/add_document", json={"title": "Rossz kulcs", "text": "A 401 hiba: rossz az api kulcs."}).json()["doc_id"]
     groq_stub.will_reply(SEEN, {"answer": "Rossz a kulcs [1].", "used_sources": [1]},
-                         "A kulcsról.")
+                         reply("A kulcsról."))
 
     data = upload(server, png_bytes).json()
     server.post("/chat", json={"session_id": "s1", "prompt": "Miről volt szó?"})
@@ -149,9 +212,9 @@ def test_image_answer_shows_its_sources_and_enters_the_chat_history(
     assert data["image_description"] == "Hibaüzenet"
     assert data["search_query"] == "401 api kulcs"
     source = data["sources"][0]
-    assert (source["doc_id"], source["text"], source["used"]) == (
-        doc_id, "A 401 hiba: rossz az api kulcs.", True)
-    history = [m["content"] for m in groq_stub.requests[2]["messages"]]
+    assert (source["doc_id"], source["title"], source["text"], source["used"]) == (
+        doc_id, "Rossz kulcs", "A 401 hiba: rossz az api kulcs.", True)
+    history = [m["content"] for m in conversation(groq_stub.requests[2])]
     assert history == ["[Kép feltöltve: kep.png] - Mi a baj?", "Rossz a kulcs [1].",
                        "Miről volt szó?"]
 

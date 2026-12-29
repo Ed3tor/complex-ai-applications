@@ -5,7 +5,7 @@ from functools import lru_cache
 from typing import TypeVar
 
 from groq import AsyncGroq
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "openai/gpt-oss-120b")
 VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
@@ -18,6 +18,21 @@ T = TypeVar("T", bound=BaseModel)
 
 class InvalidModelOutput(Exception):
     """A modell válasza nem a kért szerkezetű."""
+
+
+class GroundedAnswer(BaseModel):
+    """Válasz a felhasznált források sorszámával."""
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str
+    used_sources: list[int]
+
+    @field_validator("answer")
+    @classmethod
+    def not_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("üres válasz")
+        return value
 
 
 def create_groq_client() -> AsyncGroq | None:

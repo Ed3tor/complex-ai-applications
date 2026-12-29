@@ -7,8 +7,7 @@ from dataclasses import dataclass
 # Az embedding modell 128 tokent olvas el, ami magyarul nagyjából ennyi karakter.
 MAX_CHUNK_CHARS = 400
 
-# Koszinusz-távolság. Magyar mintán mérve (10 dokumentum) ennél a küszöbnél 21 kapcsolódó
-# keresésből 18 talált, 18 nem kapcsolódóból 1 hozott téves találatot.
+# Koszinusz-távolság, a tests/test_retrieval_quality.py kérdésein kimérve.
 MAX_DISTANCE = 0.65
 
 Embedder = Callable[[list[str]], Awaitable[list[list[float]]]]
@@ -17,12 +16,18 @@ Embedder = Callable[[list[str]], Awaitable[list[list[float]]]]
 @dataclass
 class Hit:
     doc_id: str
+    title: str
     text: str
     distance: float
 
 
 # A szám utáni pont magyarul sorszám vagy dátum ("3. fejezet"), nem mondatvég.
 SENTENCE_END = re.compile(r"(?<=[!?])\s+|(?<=[^\d\s]\.)\s+|\n+")
+
+
+def numbered(hits: list[Hit]) -> str:
+    """A találatok a promptba, a modell a sorszámukkal hivatkozik rájuk."""
+    return "\n".join(f"[{i}] {hit.title}: {hit.text}" for i, hit in enumerate(hits, 1))
 
 
 def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
@@ -45,15 +50,19 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
-async def add_document(collection, embed: Embedder, text: str) -> tuple[str, int]:
+async def add_document(
+    collection, embed: Embedder, title: str, text: str
+) -> tuple[str, int]:
     """Visszaadja a dokumentum azonosítóját és a darabok számát."""
     chunks = split_text(text)
     doc_id = str(uuid.uuid4())
     collection.add(
         ids=[f"{doc_id}:{i}" for i in range(len(chunks))],
         documents=chunks,
-        embeddings=await embed(chunks),
-        metadatas=[{"doc_id": doc_id, "chunk": i} for i in range(len(chunks))],
+        # A címmel együtt vektorizálunk, így a rövid szövegek is jobban megtalálhatók.
+        embeddings=await embed([f"{title}. {chunk}" for chunk in chunks]),
+        metadatas=[{"doc_id": doc_id, "title": title, "chunk": i}
+                   for i in range(len(chunks))],
     )
     return doc_id, len(chunks)
 
@@ -80,6 +89,7 @@ async def search(
             if distance > MAX_DISTANCE:
                 continue
             if chunk_id not in best or distance < best[chunk_id].distance:
-                best[chunk_id] = Hit(metadata["doc_id"], text, distance)
+                best[chunk_id] = Hit(
+                    metadata["doc_id"], metadata["title"], text, distance)
 
     return sorted(best.values(), key=lambda hit: hit.distance)[:limit]

@@ -5,7 +5,7 @@ import json
 import pytest
 from PIL import Image
 
-from src.backend import knowledge, vision_rag
+from src.backend import knowledge, llm, vision_rag
 
 SEEN = {"description": "Hibaüzenet egy terminálban",
         "visible_text": "Error 401", "search_query": "401 api kulcs hiba"}
@@ -57,8 +57,8 @@ def test_non_image_is_rejected():
 
 async def test_answer_is_built_from_matching_knowledge(
         groq_stub, collection, embed, png_bytes):
-    await knowledge.add_document(collection, embed, "A 401 hiba: rossz az api kulcs.")
-    await knowledge.add_document(collection, embed, "A leves alapja a paprika.")
+    await knowledge.add_document(collection, embed, "Rossz kulcs", "A 401 hiba: rossz az api kulcs.")
+    await knowledge.add_document(collection, embed, "Recept", "A leves alapja a paprika.")
     groq_stub.will_reply(SEEN, {"answer": "Rossz a kulcs [1].", "used_sources": [1]})
 
     result = await vision_rag.analyze_image(
@@ -67,10 +67,10 @@ async def test_answer_is_built_from_matching_knowledge(
     assert result.answer == "Rossz a kulcs [1]."
     assert result.description == "Hibaüzenet egy terminálban"
     assert result.search_query == "401 api kulcs hiba"
-    assert [(s.text, s.used) for s in result.sources] == [
-        ("A 401 hiba: rossz az api kulcs.", True)]
+    assert [(s.title, s.text, s.used) for s in result.sources] == [
+        ("Rossz kulcs", "A 401 hiba: rossz az api kulcs.", True)]
     final_request = groq_stub.requests[1]
-    assert "[1] A 401 hiba: rossz az api kulcs." in text_sent(final_request)
+    assert "[1] Rossz kulcs: A 401 hiba: rossz az api kulcs." in text_sent(final_request)
     assert "Mi a baj?" in text_sent(final_request)
     assert "leves" not in text_sent(final_request)
     assert len(images_sent(final_request)) == 1
@@ -88,7 +88,7 @@ async def test_structured_answers_are_requested_without_randomness(
 
 async def test_without_matching_knowledge_the_image_is_still_answered(
         groq_stub, collection, embed, png_bytes):
-    await knowledge.add_document(collection, embed, "A leves alapja a paprika.")
+    await knowledge.add_document(collection, embed, "Recept", "A leves alapja a paprika.")
     groq_stub.will_reply(SEEN, {"answer": "Egy hibaüzenet.", "used_sources": []})
 
     result = await vision_rag.analyze_image(
@@ -100,7 +100,7 @@ async def test_without_matching_knowledge_the_image_is_still_answered(
 
 async def test_invented_source_numbers_are_dropped(
         groq_stub, collection, embed, png_bytes):
-    await knowledge.add_document(collection, embed, "A 401 hiba: rossz az api kulcs.")
+    await knowledge.add_document(collection, embed, "Rossz kulcs", "A 401 hiba: rossz az api kulcs.")
     groq_stub.will_reply(SEEN, {"answer": "Valami [7].", "used_sources": [0, 7, -1]})
 
     result = await vision_rag.analyze_image(
@@ -114,7 +114,7 @@ async def test_malformed_model_output_is_an_error(
         groq_stub, collection, embed, png_bytes, reply):
     groq_stub.will_reply(reply)
 
-    with pytest.raises(vision_rag.InvalidModelOutput):
+    with pytest.raises(llm.InvalidModelOutput):
         await vision_rag.analyze_image(
             groq_stub.client, collection, embed, png_bytes, "Mi ez?")
 
@@ -122,6 +122,6 @@ async def test_malformed_model_output_is_an_error(
 async def test_empty_answer_is_an_error(groq_stub, collection, embed, png_bytes):
     groq_stub.will_reply(SEEN, {"answer": "  ", "used_sources": []})
 
-    with pytest.raises(vision_rag.InvalidModelOutput):
+    with pytest.raises(llm.InvalidModelOutput):
         await vision_rag.analyze_image(
             groq_stub.client, collection, embed, png_bytes, "Mi ez?")

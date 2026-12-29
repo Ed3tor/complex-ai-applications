@@ -14,14 +14,13 @@ A projekt célja, hogy a hagyományos "Jupyter Notebook" szintű kísérletezés
 
 ---
 
-## A beadandó tartalma (Minor szint)
+## Beadandó (Minor): hibaelhárító asszisztens
 
-Az alap a kurzus `feature/06_mlops-docker-grafana` ága. Erre két fejlesztés épül:
+A `feature/06_mlops-docker-grafana` ágra épül. Feltöltesz egy képernyőképet egy hibáról, és az asszisztens a projekt saját leírásai alapján segít: melyik port foglalt, melyik konténer nem fut, mit kell átírni.
 
-1. **Átültetés Groqra (Patch).** Minden Gemini-hívást Groq váltott fel. A Groq modellkínálatában nincs embedding modell, ezért a vektorizálás helyben fut, egy többnyelvű modellel.
-2. **Tudásbázisra épülő képelemzés (Minor).** Eddig a képelemzés csak a képet látta. Most a ChromaDB-ből megkapja a képhez és a kérdéshez kapcsolódó részleteket is, és a válaszban megjelöli, melyik forrást használta.
-
-**Példa:** a tudásbázisban van egy leírás a cég hibakódjairól. A felhasználó feltölt egy képernyőképet egy hibaüzenetről, és megkérdezi, hogyan javítsa. A modell a képről leolvassa a hibát, a rendszer megkeresi hozzá a leírást, a válasz pedig erre hivatkozik.
+* **Patch:** Gemini helyett Groq, helyben futó embeddinggel.
+* **Minor:** a képelemzés és a chat is a tudásbázisból dolgozik, és megmutatja a forrást.
+* **Tudásbázis:** 34 leírás a [data/tudasbazis.md](data/tudasbazis.md) fájlban, próbaképek a [data/mintakepek](data/mintakepek) mappában.
 
 ---
 
@@ -36,9 +35,9 @@ Ezt a két problémát oldjuk meg az architektúránkkal:
 ### 1. RAG (Retrieval-Augmented Generation) és Vektorok
 A saját dokumentumainkat vektorokká (számsorozatokká) alakítjuk az **Embedding** technológia segítségével, és egy **ChromaDB vektoradatbázisban** tároljuk. Amikor a felhasználó kérdez, a rendszer megkeresi a leginkább releváns bekezdéseket a térben, és ezt "puskaként" átadja a modellnek.
 
-* **Embedding modell:** `paraphrase-multilingual-MiniLM-L12-v2`, a `fastembed` csomaggal, a saját gépen. Az első használatkor kb. 220 MB-ot tölt le.
-* **Darabolás:** a modell legfeljebb 128 tokent olvas el egy szövegből, ezért a dokumentumokat mondathatáron, legfeljebb 400 karakteres részekre bontjuk.
-* **Küszöb:** csak a legfeljebb 0,65 koszinusz-távolságú részleteket használjuk. Egy 10 dokumentumos magyar próbán így 21 kapcsolódó keresésből 18 talált, 18 nem kapcsolódóból pedig 1 hozott téves találatot (0,8-nál 20 és 7 lett volna). Így egy macskás képhez nem kerül oda egy API-leírás csak azért, mert az volt a "legközelebbi".
+* **Embedding:** `paraphrase-multilingual-MiniLM-L12-v2`, helyben fut (első indításkor kb. 220 MB letöltés).
+* **Darabolás:** mondathatáron, legfeljebb 400 karakter, a címmel együtt vektorizálva.
+* **Küszöb:** 0,65 koszinusz-távolság. A `tests/test_retrieval_quality.py` 26 hibaüzenetéből és kérdéséből 24-hez megvan a jó leírás, 15 oda nem illőből egyik sem kap találatot.
 
 ### 2. Állapottartó (Stateful) Beszélgetés és NoSQL
 Ahhoz, hogy a gép emlékezzen a beszélgetés fonalára, bevezettünk egy **MongoDB (NoSQL) adatbázist**. 
@@ -96,15 +95,19 @@ make run-app
 
 > Ez automatikusan megnyitja a böngészőben a Streamlit alkalmazást (jellemzően a http://localhost:8501 címen).
 
-A tesztek futtatása (kulcs és adatbázisok nélkül is működnek):
+A tudásbázis betöltése (futó backend mellett, egyszer kell):
+
+```bash
+make seed
+```
+
+Tesztek (kulcs és adatbázis nélkül is futnak):
 
 ```bash
 make test
 ```
 
 ### 3. Multimodális Gépi Látás tudásbázissal (Image RAG)
-Egy képelemzés két modellhívásból és közte egy keresésből áll:
-
 ```mermaid
 sequenceDiagram
     actor User as Felhasználó (Streamlit)
@@ -126,11 +129,7 @@ sequenceDiagram
     API-->>User: 11. Válasz, források, keresési részletek
 ```
 
-**Miért így?**
-* **Miért kell az első modellhívás?** A képet nem lehet közvetlenül szöveges vektorokkal összevetni, a „Mi ez?” kérdés pedig önmagában semmire sem hasonlít. Előbb szöveggé alakítjuk, amit a képen látunk.
-* **Miért megy a kép a második hívásba is?** A leírásból részletek maradhatnak ki. Így a végső válasz magára a képre is támaszkodik.
-* **Miért ellenőrizzük a modell válaszát?** A modell kötött JSON-szerkezetben válaszol, amit a Pydantic is ellenőriz. Hibás válasz nem kerül az adatbázisba, a nem létező forrásszámokat pedig eldobjuk.
-* **Ha nincs releváns dokumentum,** a válasz csak a képre épül, és ezt a felület jelzi.
+A kép szöveges vektorokkal közvetlenül nem vethető össze, ezért az első hívás leírja, a második már a képpel és a forrásokkal együtt válaszol. A modell válaszát Pydantic ellenőrzi, a nem létező forrásszámokat eldobjuk.
 
 ### 4. Tudásgráfok és GraphRAG (Neo4j)
 A vektorok jók a szemantikai hasonlóság keresésére, de a pontos relációk (pl. "Ki kinek a felettese?") megtalálásához hálózatokra van szükség. A bemeneti szövegekből az MI entitás-kapcsolat hármasokat (Triples) nyer ki, amelyeket egy **Neo4j gráfadatbázisban** tárolunk, a felületen pedig a `streamlit-agraph` segítségével vizuálisan, interaktívan is megjelenítünk.
@@ -154,10 +153,12 @@ graph LR
 │   ├── backend/
 │   │   ├── api.py            # FastAPI végpontok
 │   │   ├── llm.py            # Groq-hívások és helyi embedding
+│   │   ├── seed.py           # Tudásbázis betöltése (make seed)
 │   │   ├── knowledge.py      # Darabolás, tárolás és keresés a ChromaDB-ben
 │   │   └── vision_rag.py     # Tudásbázisra épülő képelemzés
 │   └── client/
 │       └── app.py            # Streamlit UI (Feltöltés és Chat felület)
+├── data/                     # Tudásbázis és mintaképek
 ├── tests/                    # Automata tesztek
 ├── chroma_db/                # Lokális vektoradatbázis (automatikusan létrejön)
 ├── requirements.txt          # Függőségek (FastAPI, Streamlit, motor, chromadb, stb.)
@@ -169,8 +170,7 @@ graph LR
 ## ⚠️ Ismert jelenségek (Hibatűrés)
 
 Mivel az alkalmazás élő felhőszolgáltatásra (Groq API) támaszkodik, előfordulhatnak átmeneti hibák.
-* `429`: elérted a Groq kéréskorlátját. Egy képelemzés két kérést és nagyjából 4000 bemeneti tokent használ. Az ingyenes csomagban a látó modell korlátja a próbánk idején percenként 7000 bemeneti token és naponta 100 kérés volt, ezért gyors egymásutánban a második kép fél percig is várhat: a kliens magától újrapróbálja. A saját korlátaidat a [Groq Console](https://console.groq.com/settings/limits) mutatja.
-* `503`: a Groq átmenetileg nem érhető el, vagy hiányzik a `GROQ_API_KEY`.
-* `502`: a Groq elutasította a kérést (például rossz a kulcs), vagy a modell hibás szerkezetű választ adott.
-* A Geminivel készült korábbi vektorok nem használhatók tovább, a dokumentumokat újra fel kell tölteni.
+* `429`: elfogyott a Groq kerete. Egy képelemzés két kérés, az ingyenes csomagban percenként egy-két kép fér bele.
+* `503`: a Groq nem érhető el, vagy hiányzik a `GROQ_API_KEY`.
+* `502`: rossz a kulcs, vagy a modell hibás szerkezetű választ adott.
 * Ha a feltöltött képnél a Streamlit figyelmeztetést dob, ellenőrizd, hogy a kiterjesztés szabványos `jpg`, `jpeg` vagy `png` formátumú-e, és mérete nem haladja meg a 20MB-ot.

@@ -34,9 +34,8 @@ def test_unbroken_text_is_still_limited():
 
 
 async def test_search_returns_the_relevant_chunk_with_its_document(collection, embed):
-    doc_id, _ = await knowledge.add_document(
-        collection, embed, "A 401 hiba: rossz az api kulcs.")
-    await knowledge.add_document(collection, embed, "A leves alapja a paprika.")
+    doc_id, _ = await knowledge.add_document(collection, embed, "", "A 401 hiba: rossz az api kulcs.")
+    await knowledge.add_document(collection, embed, "", "A leves alapja a paprika.")
 
     hits = await knowledge.search(collection, embed, ["401 api kulcs"])
 
@@ -44,15 +43,24 @@ async def test_search_returns_the_relevant_chunk_with_its_document(collection, e
     assert hits[0].doc_id == doc_id
 
 
+async def test_title_is_searchable_and_returned(collection, embed):
+    await knowledge.add_document(collection, embed, "MongoDB hiba", "Nézd meg a naplót.")
+
+    hits = await knowledge.search(collection, embed, ["mongodb"])
+
+    assert [(hit.title, hit.text) for hit in hits] == [
+        ("MongoDB hiba", "Nézd meg a naplót.")]
+
+
 async def test_search_ignores_unrelated_chunks(collection, embed):
-    await knowledge.add_document(collection, embed, "A leves alapja a paprika.")
+    await knowledge.add_document(collection, embed, "", "A leves alapja a paprika.")
 
     assert await knowledge.search(collection, embed, ["mongodb"]) == []
 
 
 async def test_search_merges_queries_without_duplicates(collection, embed):
-    await knowledge.add_document(collection, embed, "Az api kulcs titkos.")
-    await knowledge.add_document(collection, embed, "A leves alapja a paprika.")
+    await knowledge.add_document(collection, embed, "", "Az api kulcs titkos.")
+    await knowledge.add_document(collection, embed, "", "A leves alapja a paprika.")
 
     hits = await knowledge.search(
         collection, embed, ["api kulcs", "api", "leves paprika"])
@@ -63,7 +71,7 @@ async def test_search_merges_queries_without_duplicates(collection, embed):
 
 async def test_search_limits_the_number_of_hits(collection, embed):
     for i in range(5):
-        await knowledge.add_document(collection, embed, f"Az api kulcs {i}")
+        await knowledge.add_document(collection, embed, "", f"Az api kulcs {i}")
 
     assert len(await knowledge.search(collection, embed, ["api kulcs"], limit=3)) == 3
 
@@ -73,7 +81,7 @@ async def test_search_in_empty_collection(collection, embed):
 
 
 async def test_search_without_usable_query(collection, embed):
-    await knowledge.add_document(collection, embed, "Az api kulcs titkos.")
+    await knowledge.add_document(collection, embed, "", "Az api kulcs titkos.")
 
     assert await knowledge.search(collection, embed, ["", "  "]) == []
 
@@ -81,12 +89,8 @@ async def test_search_without_usable_query(collection, embed):
 @pytest.mark.slow
 async def test_real_model_separates_hungarian_topics(collection):
     from src.backend.llm import embed_texts
-    await knowledge.add_document(
-        collection, embed_texts,
-        "A 401 Unauthorized hiba azt jelenti, hogy hiányzik vagy érvénytelen az API kulcs.")
-    await knowledge.add_document(
-        collection, embed_texts,
-        "A gulyásleves marhahúsból, burgonyából és paprikából készül.")
+    await knowledge.add_document(collection, embed_texts, "", "A 401 Unauthorized hiba azt jelenti, hogy hiányzik vagy érvénytelen az API kulcs.")
+    await knowledge.add_document(collection, embed_texts, "", "A gulyásleves marhahúsból, burgonyából és paprikából készül.")
 
     error_hits = await knowledge.search(
         collection, embed_texts, ["Képernyőkép: Error 401 invalid api key"])
