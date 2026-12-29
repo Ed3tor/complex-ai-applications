@@ -1,7 +1,7 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=flat&logo=fastapi)
 ![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?style=flat&logo=streamlit&logoColor=white)
-![Google Gemini](https://img.shields.io/badge/Google%20Gemini-8E75B2?style=flat&logo=googlegemini&logoColor=white)
+![Groq](https://img.shields.io/badge/Groq-F55036?style=flat)
 ![ChromaDB](https://img.shields.io/badge/ChromaDB-FC5E20?style=flat)
 ![MongoDB](https://img.shields.io/badge/MongoDB-4EA94B?style=flat&logo=mongodb&logoColor=white)
 ![Neo4j](https://img.shields.io/badge/Neo4j-018bff?style=flat&logo=neo4j&logoColor=white)
@@ -14,9 +14,20 @@ A projekt célja, hogy a hagyományos "Jupyter Notebook" szintű kísérletezés
 
 ---
 
+## A beadandó tartalma (Minor szint)
+
+Az alap a kurzus `feature/06_mlops-docker-grafana` ága. Erre két fejlesztés épül:
+
+1. **Átültetés Groqra (Patch).** Minden Gemini-hívást Groq váltott fel. A Groq modellkínálatában nincs embedding modell, ezért a vektorizálás helyben fut, egy többnyelvű modellel.
+2. **Tudásbázisra épülő képelemzés (Minor).** Eddig a képelemzés csak a képet látta. Most a ChromaDB-ből megkapja a képhez és a kérdéshez kapcsolódó részleteket is, és a válaszban megjelöli, melyik forrást használta.
+
+**Példa:** a tudásbázisban van egy leírás a cég hibakódjairól. A felhasználó feltölt egy képernyőképet egy hibaüzenetről, és megkérdezi, hogyan javítsa. A modell a képről leolvassa a hibát, a rendszer megkeresi hozzá a leírást, a válasz pedig erre hivatkozik.
+
+---
+
 ##  RAG és a "Memória"
 
-A modern Nagy Nyelvi Modellek (LLM-ek, mint a Gemini) lenyűgözőek, de van két komoly kihívás velük kapcsolatban:
+A modern Nagy Nyelvi Modellek (LLM-ek) lenyűgözőek, de van két komoly kihívás velük kapcsolatban:
 1. **Nincs friss/privát tudásuk:** Nem látnak bele a vállalatod belső dokumentumaiba.
 2. **"Amnéziásak":** Minden HTTP kérést tiszta lappal kezdenek, nem emlékszenek az egy perccel ezelőtt feltett kérdésedre.
 
@@ -24,6 +35,10 @@ Ezt a két problémát oldjuk meg az architektúránkkal:
 
 ### 1. RAG (Retrieval-Augmented Generation) és Vektorok
 A saját dokumentumainkat vektorokká (számsorozatokká) alakítjuk az **Embedding** technológia segítségével, és egy **ChromaDB vektoradatbázisban** tároljuk. Amikor a felhasználó kérdez, a rendszer megkeresi a leginkább releváns bekezdéseket a térben, és ezt "puskaként" átadja a modellnek.
+
+* **Embedding modell:** `paraphrase-multilingual-MiniLM-L12-v2`, a `fastembed` csomaggal, a saját gépen. Az első használatkor kb. 220 MB-ot tölt le.
+* **Darabolás:** a modell legfeljebb 128 tokent olvas el egy szövegből, ezért a dokumentumokat mondathatáron, legfeljebb 400 karakteres részekre bontjuk.
+* **Küszöb:** csak a legfeljebb 0,65 koszinusz-távolságú részleteket használjuk. Egy 10 dokumentumos magyar próbán így 21 kapcsolódó keresésből 18 talált, 18 nem kapcsolódóból pedig 1 hozott téves találatot (0,8-nál 20 és 7 lett volna). Így egy macskás képhez nem kerül oda egy API-leírás csak azért, mert az volt a "legközelebbi".
 
 ### 2. Állapottartó (Stateful) Beszélgetés és NoSQL
 Ahhoz, hogy a gép emlékezzen a beszélgetés fonalára, bevezettünk egy **MongoDB (NoSQL) adatbázist**. 
@@ -39,7 +54,7 @@ A projekt a legmodernebb ipari standardokra (Docker Compose) épül:
 * **Backend:** `FastAPI` (Aszinkron API), `Motor` (Aszinkron MongoDB driver) és `Pillow` (Memórián belüli képkezelés).
 * **Frontend:** `Streamlit` (Modern, Python-alapú chat UI).
 * **Adatbázisok:** `ChromaDB` (vektoroknak) és `MongoDB` (munkameneteknek és chat logoknak).
-* **MI Integráció:** Hivatalos `google-genai` SDK.
+* **MI Integráció:** Hivatalos `groq` SDK. Szöveghez `openai/gpt-oss-120b`, képhez `qwen/qwen3.8-27b` (a `.env` fájlban cserélhetők).
 
 ---
 
@@ -47,10 +62,11 @@ A projekt a legmodernebb ipari standardokra (Docker Compose) épül:
 
 ### 1. Előfeltételek és Beállítások
 Győződj meg róla, hogy a VS Code-ban a DevContainer felépült (a Docker Compose alapján). 
-Létre kell hoznod egy `.env` nevű fájlt a projekt gyökerében:
+Létre kell hoznod egy `.env` nevű fájlt a projekt gyökerében (minta: `.env.example`). Kulcsot a [Groq Console](https://console.groq.com/keys) oldalán kérhetsz:
 ```env
-GEMINI_API_KEY=ide_masold_a_sajat_kulcsod
+GROQ_API_KEY=ide_masold_a_sajat_groq_kulcsod
 ```
+> Kulcs nélkül is elindul a backend, de az MI-végpontok `503` hibával jelzik, hogy hiányzik.
 
 ## 2. Csatlakozás a MongoDB-hez (VS Code Plugin)
 Nem kell vaktában kódolnod! A DevContainer tartalmaz egy hivatalos MongoDB kiterjesztést.
@@ -80,38 +96,48 @@ make run-app
 
 > Ez automatikusan megnyitja a böngészőben a Streamlit alkalmazást (jellemzően a http://localhost:8501 címen).
 
-### 3. Multimodális Gépi Látás (Vision)
-A rendszer képes képeket (számlákat, diagramokat, vizuális adatokat) fogadni és feldolgozni a Gemini 3.5 Flash modell segítségével, ami közvetlenül strukturált adatokat vagy elemzést generál a bináris fájlokból.
+A tesztek futtatása (kulcs és adatbázisok nélkül is működnek):
 
-###  Az Adatfolyam Vizualizációja (Multimodális Látvány)
-Az alábbi ábra bemutatja, hogyan utazik egy képes-szöveges kérés a kliensgéptől egészen az MI szerveréig és vissza:
+```bash
+make test
+```
+
+### 3. Multimodális Gépi Látás tudásbázissal (Image RAG)
+Egy képelemzés két modellhívásból és közte egy keresésből áll:
 
 ```mermaid
 sequenceDiagram
     actor User as Felhasználó (Streamlit)
     participant API as FastAPI Backend
+    participant Groq as Groq (látó modell)
+    participant Chroma as ChromaDB
     participant Mongo as MongoDB
-    participant Gemini as Google Gemini API
 
-    User->>API: 1. POST /chat_with_image (Kép bytes + Kérdés text)
-    activate API
-    API->>API: 2. Kép memóriába konvertálása (PIL / io.BytesIO)
-    API->>Gemini: 3. generate_content([Kép, Kérdés])
-    activate Gemini
-    Gemini-->>API: 4. Elemzés / Válasz visszatérése
-    deactivate Gemini
-    API->>Mongo: 5. Kérés és Válasz aszinkron mentése (Chat History)
-    Mongo-->>API: Sikeres mentés (Ack)
-    API-->>User: 6. JSON válasz (Szöveg + Képfájl metaadat)
-    deactivate API
-    User->>User: 7. Frontend frissíti a UI-t (Új üzenet a chaten)
+    User->>API: 1. POST /chat_with_image (kép + kérdés)
+    API->>API: 2. Kép ellenőrzése, kicsinyítése (Pillow)
+    API->>Groq: 3. Mi látható a képen, és mire keressünk?
+    Groq-->>API: 4. Leírás, látható szöveg, keresőkifejezés
+    API->>API: 5. A három keresőszöveg vektorizálása helyben
+    API->>Chroma: 6. Keresés (keresőkifejezés + látható szöveg + kérdés)
+    Chroma-->>API: 7. Legfeljebb 3 releváns részlet
+    API->>Groq: 8. Kép + kérdés + számozott források
+    Groq-->>API: 9. Válasz és a felhasznált források száma
+    API->>Mongo: 10. Kérdés és válasz mentése (Chat History)
+    API-->>User: 11. Válasz, források, keresési részletek
 ```
+
+**Miért így?**
+* **Miért kell az első modellhívás?** A képet nem lehet közvetlenül szöveges vektorokkal összevetni, a „Mi ez?” kérdés pedig önmagában semmire sem hasonlít. Előbb szöveggé alakítjuk, amit a képen látunk.
+* **Miért megy a kép a második hívásba is?** A leírásból részletek maradhatnak ki. Így a végső válasz magára a képre is támaszkodik.
+* **Miért ellenőrizzük a modell válaszát?** A modell kötött JSON-szerkezetben válaszol, amit a Pydantic is ellenőriz. Hibás válasz nem kerül az adatbázisba, a nem létező forrásszámokat pedig eldobjuk.
+* **Ha nincs releváns dokumentum,** a válasz csak a képre épül, és ezt a felület jelzi.
+
 ### 4. Tudásgráfok és GraphRAG (Neo4j)
 A vektorok jók a szemantikai hasonlóság keresésére, de a pontos relációk (pl. "Ki kinek a felettese?") megtalálásához hálózatokra van szükség. A bemeneti szövegekből az MI entitás-kapcsolat hármasokat (Triples) nyer ki, amelyeket egy **Neo4j gráfadatbázisban** tárolunk, a felületen pedig a `streamlit-agraph` segítségével vizuálisan, interaktívan is megjelenítünk.
 
 ```mermaid
 graph LR
-    A[Nyers Szöveg] -->|API Kérés| B(Gemini 3.5 Flash)
+    A[Nyers Szöveg] -->|API Kérés| B(Groq gpt-oss-120b)
     B -->|Entitás Kinyerés| C{JSON Triples}
     C -->|Relációk| D[(Neo4j Gráfadatbázis)]
     C -->|Vizuális Render| E[Streamlit UI - Agraph]
@@ -125,10 +151,14 @@ graph LR
 │   ├── devcontainer.json
 │   └── docker-compose.yml    # Itt van definiálva a Python és a MongoDB konténer
 ├── src/
-│   ├── backend/          
-│   │   └── api.py            # FastAPI végpontok (RAG és Chat logika)
-│   └── frontend/
+│   ├── backend/
+│   │   ├── api.py            # FastAPI végpontok
+│   │   ├── llm.py            # Groq-hívások és helyi embedding
+│   │   ├── knowledge.py      # Darabolás, tárolás és keresés a ChromaDB-ben
+│   │   └── vision_rag.py     # Tudásbázisra épülő képelemzés
+│   └── client/
 │       └── app.py            # Streamlit UI (Feltöltés és Chat felület)
+├── tests/                    # Automata tesztek
 ├── chroma_db/                # Lokális vektoradatbázis (automatikusan létrejön)
 ├── requirements.txt          # Függőségek (FastAPI, Streamlit, motor, chromadb, stb.)
 ├── Makefile                  # Egyszerűsített parancsok futtatáshoz
@@ -138,6 +168,9 @@ graph LR
 
 ## ⚠️ Ismert jelenségek (Hibatűrés)
 
-Mivel az alkalmazás élő felhőszolgáltatásokra (Google Gemini API) támaszkodik, előfordulhatnak terhelési tüskék a szervereiken. 
-* Ha a felületen `503 UNAVAILABLE` (Leterheltség) hibát kapsz: a Google szerverei ideiglenesen túlterheltek. Várj pár másodpercet és próbáld újra elküldeni az üzenetet.
+Mivel az alkalmazás élő felhőszolgáltatásra (Groq API) támaszkodik, előfordulhatnak átmeneti hibák.
+* `429`: elérted a Groq kéréskorlátját. Egy képelemzés két kérést használ. A saját korlátaidat a [Groq Console](https://console.groq.com/settings/limits) mutatja.
+* `503`: a Groq átmenetileg nem érhető el, vagy hiányzik a `GROQ_API_KEY`.
+* `502`: a Groq elutasította a kérést (például rossz a kulcs), vagy a modell hibás szerkezetű választ adott.
+* A Geminivel készült korábbi vektorok nem használhatók tovább, a dokumentumokat újra fel kell tölteni.
 * Ha a feltöltött képnél a Streamlit figyelmeztetést dob, ellenőrizd, hogy a kiterjesztés szabványos `jpg`, `jpeg` vagy `png` formátumú-e, és mérete nem haladja meg a 20MB-ot.
