@@ -175,6 +175,18 @@ graph LR
 * A `/diagnose` végpont soronként egy JSON eseményt küld (NDJSON).
 * Korlát: az ügynök a backendben fut és Groqot használ, ezért ezek leállását nem tudja kivizsgálni.
 
+#### Kipróbálás
+
+A konténereket a saját géped termináljából állítsd le, ne a DevContainerből. A nevüket a `docker ps` írja ki.
+
+| Hiba | Előidézés | Kérdés a Diagnosztika fülön |
+|---|---|---|
+| Leállt MongoDB | `docker stop <mongo konténer>`, majd írj a chatbe | A chat hibát dob, pedig tegnap még ment. |
+| Leállt Neo4j | `docker stop <neo4j konténer>`, majd rajzoltass egy gráfot | Nem működik a tudásgráf. |
+| Hibás kérés | A `/docs` oldalon hívd meg a `/chat` végpontot `session_id` nélkül | Hibát kapok, amikor a chatet hívom. |
+
+Utána indítsd vissza a konténert (`docker start <konténer>`), és kérdezd meg: „Minden rendben van most?” Az ügynök látja a korábbi hibát, és azt is, hogy már megszűnt.
+
 ## Project struktúra
 
 ```
