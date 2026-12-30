@@ -95,9 +95,11 @@ def describe(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"[:MAX_ERROR_CHARS]
 
 
-def host_of(url: str) -> str:
-    """Csak a gép neve és a port, a címben lévő felhasználónév és jelszó nélkül."""
-    return urlsplit(url).netloc.split("@")[-1]
+def without_password(url: str) -> str:
+    """A cím a benne lévő felhasználónév és jelszó nélkül."""
+    parts = urlsplit(url)
+    host = parts.netloc.split("@")[-1]
+    return f"{parts.scheme}://{host}"
 
 
 def request_fields(operation: dict, schemas: dict) -> dict:
@@ -223,14 +225,16 @@ class Toolbox:
         return {"backend_scraped": backend_scraped, "endpoints": endpoints}
 
     async def read_config(self) -> dict:
-        """A kulcsnak csak a megléte, a címeknek csak a host része kerül a modellhez."""
+        """A kulcsnak csak a megléte, a címek pedig jelszó nélkül kerülnek a modellhez."""
         return {
-            "groq_api_key": "beállítva" if os.getenv("GROQ_API_KEY") else "hiányzik",
-            "text_model": TEXT_MODEL,
-            "vision_model": VISION_MODEL,
+            "GROQ_API_KEY": "beállítva" if os.getenv("GROQ_API_KEY") else "hiányzik",
+            "GROQ_TEXT_MODEL": TEXT_MODEL,
+            "GROQ_VISION_MODEL": VISION_MODEL,
+            "MONGO_URI": without_password(config.MONGO_URI),
+            "NEO4J_URI": without_password(config.NEO4J_URI),
+            "PROMETHEUS_URL": without_password(config.PROMETHEUS_URL),
+            "GRAFANA_URL": without_password(config.GRAFANA_URL),
             "embedding_model": EMBEDDING_MODEL,
-            "mongodb": host_of(config.MONGO_URI),
-            "neo4j": host_of(config.NEO4J_URI),
             "backend_in_container": os.path.exists("/.dockerenv"),
         }
 

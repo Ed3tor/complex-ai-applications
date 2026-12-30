@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from src.backend import knowledge
+from src.backend import config, knowledge
 from src.backend.diagnostics import ErrorLog, Toolbox
 
 
@@ -111,15 +111,22 @@ async def test_config_never_reveals_secrets(toolbox, monkeypatch):
 
     result = await toolbox.run("read_config", "{}")
 
-    assert result["groq_api_key"] == "beállítva"
-    assert result["mongodb"] == "mongo:27017"
+    assert result["GROQ_API_KEY"] == "beállítva"
+    assert result["MONGO_URI"] == "mongodb://mongo:27017"
+    assert result["NEO4J_URI"] == "bolt://neo4j:7687"
     assert "titkos" not in str(result) and "jelszo" not in str(result)
+
+
+async def test_config_uses_the_real_setting_names(toolbox):
+    result = await toolbox.run("read_config", "{}")
+
+    assert set(config.SETTING_NAMES) <= set(result)
 
 
 async def test_missing_key_is_visible_in_config(toolbox, monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "")
 
-    assert (await toolbox.run("read_config", "{}"))["groq_api_key"] == "hiányzik"
+    assert (await toolbox.run("read_config", "{}"))["GROQ_API_KEY"] == "hiányzik"
 
 
 async def test_knowledge_search_returns_matching_guides(toolbox, embed):

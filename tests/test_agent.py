@@ -4,7 +4,7 @@ import groq
 import pytest
 from conftest import BAD_TOOL_CALL, ToolCall
 
-from src.backend import agent, llm
+from src.backend import agent, config, llm
 
 
 class FakeToolbox:
@@ -44,6 +44,16 @@ async def test_agent_investigates_then_gives_a_diagnosis(groq_stub):
     assert tool_message["role"] == "tool"
     assert json.loads(tool_message["content"]) == {
         "step": 1, "result": {"mongodb": {"ok": False}}}
+
+
+async def test_model_knows_the_real_setting_names(groq_stub):
+    groq_stub.will_reply(ToolCall("check_services", {}), submit())
+
+    await run(groq_stub)
+
+    instructions = groq_stub.requests[0]["messages"][0]["content"]
+    assert "NEO4J_URI" in config.SETTING_NAMES
+    assert all(name in instructions for name in config.SETTING_NAMES)
 
 
 async def test_diagnosis_without_investigation_is_sent_back(groq_stub):
