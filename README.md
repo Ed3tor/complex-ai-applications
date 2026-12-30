@@ -62,13 +62,22 @@ A projekt a legmodernebb ipari standardokra (Docker Compose) épül:
 
 A projekt a VS Code DevContainerében fut. Minden parancsot az ottani terminálban adj ki, mert az adatbázisok csak a konténerek közös hálózatán érhetők el a beállított néven.
 
+**Előfeltételek:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) és [VS Code](https://code.visualstudio.com/) a *Dev Containers* bővítménnyel. Indítás előtt a Docker Desktop fusson.
+
+**Letöltés:**
+
+```bash
+git clone -b feature/07_groq-image-rag https://github.com/Ed3tor/complex-ai-applications.git
+cd complex-ai-applications
+```
+
 1. **Kulcs:** hozz létre egy `.env` fájlt a projekt gyökerében (minta: `.env.example`). Kulcsot a [Groq Console](https://console.groq.com/keys) oldalán kérhetsz.
    ```env
    GROQ_API_KEY=ide_masold_a_sajat_groq_kulcsod
    ```
    Kulcs nélkül is elindul a backend, de az MI-végpontok `503` hibával jelzik, hogy hiányzik.
 
-2. **Konténerek:** nyisd meg a mappát VS Code-ban, és válaszd a *Dev Containers: Reopen in Container* parancsot. Ez elindítja az összes szolgáltatást, és telepíti a függőségeket.
+2. **Konténerek:** nyisd meg a mappát VS Code-ban, és válaszd a *Dev Containers: Reopen in Container* parancsot. Ez elindítja az összes szolgáltatást, és telepíti a függőségeket. Az első indítás a letöltések miatt több percig is tarthat. Ha utána egy parancsra `command not found` hiba jön, nyiss egy új terminált.
 
 3. **Backend:** az első terminálban.
    ```bash
